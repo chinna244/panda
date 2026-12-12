@@ -79,10 +79,17 @@ void race_test_rx(const CANPacket_t *pkt, uint8_t bus) {
   const RaceSlot *slot = safety_race_slot();
   race_rx(slot, pkt, bus);
 }
-// the safety state the race reads (no rx hooks run in these tests)
+// the same for the shadow slot
+void shadow_test_rx(const CANPacket_t *pkt, uint8_t bus) {
+  const ShadowSlot *slot = safety_shadow_slot();
+  shadow_rx(slot, pkt, bus);
+}
+// the safety state the race reads (no rx hooks run in these tests), in both redundant copies
 void race_test_set_state(bool allowed, bool moving) {
-  safety.controls_allowed = allowed;
-  safety.vehicle_moving = moving;
+  safety_a.state.controls_allowed = allowed;
+  safety_a.state.vehicle_moving = moving;
+  safety_b.state.controls_allowed = allowed;
+  safety_b.state.vehicle_moving = moving;
 }
 
 // back to power-up: no schedules tracked, nothing held or pending

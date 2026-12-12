@@ -22,7 +22,7 @@ CANPacket = libpanda_py.CANPacket
 
 RADAR_RACE, PCM_HOLD, RACE_PROBE = (f.value for f in (MazdaSafetyFlags.RADAR_RACE, MazdaSafetyFlags.PCM_HOLD,
                                                      MazdaSafetyFlags.RACE_PROBE))
-CRZ_INFO, ENGINE = 0x21B, 0xFD
+CRZ_INFO, CRZ_CTRL, ENGINE = 0x21B, 0x21C, 0xFD
 HOLD_ID = 0x21A << 18
 PERIOD = 20000
 RADAR_US = 236   # CRZ_INFO on the bus
@@ -37,6 +37,7 @@ READ_US = 1000   # the PCM reads this long after 0xFD is due
 for name, argtypes, restype in (
   ("can_send", [ctypes.POINTER(CANPacket), ctypes.c_uint8, ctypes.c_bool], None),
   ("race_test_rx", [ctypes.POINTER(CANPacket), ctypes.c_uint8], None),
+  ("shadow_test_rx", [ctypes.POINTER(CANPacket), ctypes.c_uint8], None),
   ("race_test_tx_done", [ctypes.c_uint8, ctypes.c_uint32], None),
   ("race_test_set_state", [ctypes.c_bool, ctypes.c_bool], None),
   ("race_test_reset", [], None),
@@ -319,6 +320,127 @@ class TestRace(unittest.TestCase):
     self.run_bus(bus, 10)
     lib.race_probe_skip(5)
     self.run_bus(bus, 20, start=10)
+
+
+RACE_BUF_SHADOW = 3
+SHADOW_MAX_AGE_US = 250_000
+
+
+def crz_ctrl(lead_distance, base="0801a20000001000"):
+  """A CRZ_CTRL; the default base is the radar's own with CRZ_ACTIVE set and no lead."""
+  d = bytearray.fromhex(base)
+  d[2] = (d[2] & 0x7F) | (0x80 if lead_distance else 0)
+  d[3] = (d[3] & 0x1F) | (lead_distance << 5)
+  return bytes(d)
+
+
+class TestShadow(unittest.TestCase):
+  """The shadow slot on Mazda's CRZ_CTRL: openpilot's frame is kept, and each of the radar's frames
+  is followed by a copy carrying openpilot's lead, out of its own dedicated buffer."""
+
+  def setUp(self):
+    self.configure(RADAR_RACE | PCM_HOLD)
+
+  def configure(self, param):
+    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, param))
+    lib.race_test_reset()
+    lib.race_test_set_state(True, True)
+    self.drain()
+    timer.value = 1_000_000
+
+  def tearDown(self):
+    self.drain()  # a blocked frame comes back on the rx queue
+
+  @staticmethod
+  def drain():
+    for q in (lib.tx1_q, lib.rx_q):
+      while lib.can_pop(q, ctypes.byref(CANPacket())):
+        pass
+
+  def ask(self, lead_distance):
+    lib.can_send(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(lead_distance, "0000000000000000"))), 0, False)
+
+  def radar(self, lead_distance, addr=CRZ_CTRL, bus=0):
+    """The radar's frame on the bus; the copy the panda sent after it, or None. The copy then leaves the bus."""
+    n = hw_log_n.value
+    lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(addr, bus, crz_ctrl(lead_distance))), bus)
+    if hw_log_n.value == n:
+      return None
+    self.assertEqual(n + 1, hw_log_n.value)
+    f = hw_log[n % 64]
+    self.assertEqual((RACE_BUF_SHADOW, 0, CRZ_CTRL, 0, 8), (f.buf, f.bus, f.addr, f.extended, f.len))
+    lib.race_test_tx_done(RACE_BUF_SHADOW, timer.value + 300)
+    return bytes(f.data)
+
+  def test_openpilots_frame_is_kept_not_queued(self):
+    self.ask(2)
+    self.assertFalse(lib.can_pop(lib.tx1_q, ctypes.byref(CANPacket())))
+
+  def test_the_radars_frame_is_followed_by_openpilots_lead(self):
+    self.ask(2)
+    self.assertEqual(crz_ctrl(2), self.radar(0))
+    self.assertEqual(crz_ctrl(2), self.radar(0))  # every one of them
+
+  def test_the_radars_distance_stays_while_both_have_a_lead(self):
+    self.ask(2)
+    self.assertIsNone(self.radar(4))
+    self.ask(0)
+    self.assertEqual(crz_ctrl(0), self.radar(4))
+
+  def test_nothing_without_openpilots_frame_or_engagement(self):
+    self.assertIsNone(self.radar(0))
+    self.ask(2)
+    lib.race_test_set_state(False, True)
+    self.assertIsNone(self.radar(0))
+
+  def test_only_the_slots_frame_on_its_bus(self):
+    self.ask(2)
+    self.assertIsNone(self.radar(0, addr=CRZ_INFO))
+    self.assertIsNone(self.radar(0, bus=2))
+
+  def test_a_pending_copy_is_not_replaced(self):
+    self.ask(2)
+    n = hw_log_n.value
+    lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
+    lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
+    self.assertEqual(n + 1, hw_log_n.value)
+    lib.race_test_tx_done(RACE_BUF_SHADOW, timer.value)
+
+  def test_the_copy_leaves_the_race_buffers_alone(self):
+    self.ask(2)
+    self.radar(0)
+    self.assertEqual(0, hw_pending.value)
+    self.assertEqual(RACE_BUF_SHADOW, hw_log[(hw_log_n.value - 1) % 64].buf)
+
+  def test_a_stale_frame_is_forgotten_for_good(self):
+    self.ask(2)
+    timer.value += SHADOW_MAX_AGE_US - 1
+    self.assertEqual(crz_ctrl(2), self.radar(0))
+    timer.value += 1
+    self.assertIsNone(self.radar(0))
+    timer.value += (1 << 32) - SHADOW_MAX_AGE_US  # the timer wraps back to openpilot's frame
+    self.assertIsNone(self.radar(0))
+    self.ask(2)
+    self.assertEqual(crz_ctrl(2), self.radar(0))
+
+  def test_a_mode_change_forgets_the_frame(self):
+    self.ask(2)
+    self.configure(RADAR_RACE | PCM_HOLD)
+    self.assertIsNone(self.radar(0))
+
+  def test_leaving_the_race_forgets_the_frame(self):
+    self.ask(2)
+    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, 0))
+    self.assertIsNone(self.radar(0))
+    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, RADAR_RACE | PCM_HOLD))
+    lib.race_test_set_state(True, True)
+    self.assertIsNone(self.radar(0))
+
+  def test_no_slot_without_the_race(self):
+    self.configure(0)
+    self.ask(2)  # not in the stock tx list: blocked
+    self.assertFalse(lib.can_pop(lib.tx1_q, ctypes.byref(CANPacket())))
+    self.assertIsNone(self.radar(0))
 
 
 if __name__ == "__main__":
