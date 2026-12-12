@@ -200,6 +200,7 @@ bool llcan_init(FDCAN_GlobalTypeDef *FDCANx) {
     FDCANx->GFC &= ~(FDCAN_GFC_ANFE); // Accept extended frames to FIFO 0
     FDCANx->GFC &= ~(FDCAN_GFC_ANFS); // Accept standard frames to FIFO 0
 
+    COMPILE_TIME_ASSERT((FDCAN_RX_FIFO_0_EL_CNT + FDCAN_TX_EL_CNT) <= (FDCAN_OFFSET / FDCAN_RX_FIFO_0_EL_SIZE));  // 47 a module
     uint32_t RxFIFO0SA = FDCAN_START_ADDRESS + (can_number * FDCAN_OFFSET);
     uint32_t TxFIFOSA = RxFIFO0SA + (FDCAN_RX_FIFO_0_EL_CNT * FDCAN_RX_FIFO_0_EL_SIZE);
 

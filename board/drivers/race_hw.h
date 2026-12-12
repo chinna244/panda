@@ -154,7 +154,6 @@ static void race_tx_complete(uint8_t can_number) {
 // frames back to back. And the timer compares, the same for every bus.
 static void race_hw_init(uint8_t can_number) {
   COMPILE_TIME_ASSERT(RACE_BUF_SHADOW < FDCAN_TX_BUF_EL_CNT);
-  COMPILE_TIME_ASSERT((FDCAN_RX_FIFO_0_EL_CNT + FDCAN_TX_EL_CNT) <= (FDCAN_OFFSET / FDCAN_RX_FIFO_0_EL_SIZE));  // 47 a module
   mpu_safety_open();
   const RaceSlot *race_slot = safety_race_slot();
   llcan_no_tx_pause[can_number] = (race_slot != NULL) && (race_slot->period_us != 0U) &&

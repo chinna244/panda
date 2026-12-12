@@ -184,21 +184,23 @@ class Bus:
     return self.sent
 
 
+def configure(param, allowed=True, moving=True):
+  """The Mazda mode under param, from power-up."""
+  assert lib.set_safety_hooks(CarParams.SafetyModel.mazda, param) == 0
+  lib.race_test_reset()
+  lib.race_test_set_state(allowed, moving)
+
+
 class TestRace(unittest.TestCase):
   def setUp(self):
-    self.configure(RADAR_RACE | PCM_HOLD)
-
-  def configure(self, param, allowed=True, moving=True):
-    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, param))
-    lib.race_test_reset()
-    lib.race_test_set_state(allowed, moving)
+    configure(RADAR_RACE | PCM_HOLD)
 
   def run_bus(self, bus, cycles, start=0, **kw):
     for n in range(start, cycles):
       self.assertEqual(1, bus.cycle(n, **kw))  # our frame after every radar frame
 
   def test_denso_slot_never_holds(self):
-    self.configure(RADAR_RACE)
+    configure(RADAR_RACE)
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
     self.run_bus(bus, 200)
     self.assertEqual(0, tel.holds)
@@ -224,11 +226,11 @@ class TestRace(unittest.TestCase):
     # (its interrupt's latency, 250 us on every other cycle here) and the radar gets in first.
     def late(n):
       return 250 * (n % 2)
-    self.configure(RADAR_RACE)  # unheld
+    configure(RADAR_RACE)  # unheld
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR - 100, beacon_late=late)
     self.run_bus(bus, 100)
     self.assertEqual(50, len(bus.stale))
-    self.configure(RADAR_RACE | PCM_HOLD)
+    configure(RADAR_RACE | PCM_HOLD)
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR - 100, beacon_late=late)
     self.run_bus(bus, 400)
     self.assertGreater(tel.holds, 200)
@@ -239,7 +241,7 @@ class TestRace(unittest.TestCase):
                          ("the burst keeps the radar's frame anyway", RADAR - 1000),
                          ("half a period apart", RADAR + 10000)):
       with self.subTest(name):
-        self.configure(RADAR_RACE | PCM_HOLD)
+        configure(RADAR_RACE | PCM_HOLD)
         bus = Bus(self, radar_phase=RADAR, beacon_phase=beacon)
         self.run_bus(bus, 300)
         self.assertEqual(0, tel.holds)
@@ -265,7 +267,7 @@ class TestRace(unittest.TestCase):
     self.assertEqual(0, tel.probe)
 
   def test_probe_can_switch_the_hold_off(self):
-    self.configure(RADAR_RACE | PCM_HOLD | RACE_PROBE, allowed=False, moving=False)
+    configure(RADAR_RACE | PCM_HOLD | RACE_PROBE, allowed=False, moving=False)
     lib.race_probe_set(0, 1)
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
     self.run_bus(bus, 100, op_accel_raw=4095 + 300, radar_active=False)  # parked, radar's ACC off
@@ -305,7 +307,7 @@ class TestRace(unittest.TestCase):
     self.assertLessEqual(frames * (HOLD_US + 6), 4000)
 
   def test_probe_skips_a_fire(self):
-    self.configure(RADAR_RACE | PCM_HOLD | RACE_PROBE, allowed=False, moving=False)
+    configure(RADAR_RACE | PCM_HOLD | RACE_PROBE, allowed=False, moving=False)
     lib.race_probe_set(0, 1)
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
     sent = []
@@ -336,15 +338,14 @@ def crz_ctrl(lead_distance, base="0801a20000001000"):
 
 class TestShadow(unittest.TestCase):
   """The shadow slot on Mazda's CRZ_CTRL: openpilot's frame is kept, and each of the radar's frames
-  is followed by a copy carrying openpilot's lead, out of its own dedicated buffer."""
+  is followed by a copy carrying openpilot's lead, out of its own dedicated buffer. Which copy is
+  built is the mode's (opendbc test_mazda.py); these test the plumbing."""
 
   def setUp(self):
     self.configure(RADAR_RACE | PCM_HOLD)
 
   def configure(self, param):
-    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, param))
-    lib.race_test_reset()
-    lib.race_test_set_state(True, True)
+    configure(param)
     self.drain()
     timer.value = 1_000_000
 
@@ -381,16 +382,7 @@ class TestShadow(unittest.TestCase):
     self.assertEqual(crz_ctrl(2), self.radar(0))
     self.assertEqual(crz_ctrl(2), self.radar(0))  # every one of them
 
-  def test_the_radars_distance_stays_while_both_have_a_lead(self):
-    self.ask(2)
-    self.assertIsNone(self.radar(4))
-    self.ask(0)
-    self.assertEqual(crz_ctrl(0), self.radar(4))
-
-  def test_nothing_without_openpilots_frame_or_engagement(self):
-    self.assertIsNone(self.radar(0))
-    self.ask(2)
-    lib.race_test_set_state(False, True)
+  def test_nothing_without_openpilots_frame(self):
     self.assertIsNone(self.radar(0))
 
   def test_only_the_slots_frame_on_its_bus(self):
@@ -408,9 +400,8 @@ class TestShadow(unittest.TestCase):
 
   def test_the_copy_leaves_the_race_buffers_alone(self):
     self.ask(2)
-    self.radar(0)
+    self.radar(0)  # checks the copy's buffer
     self.assertEqual(0, hw_pending.value)
-    self.assertEqual(RACE_BUF_SHADOW, hw_log[(hw_log_n.value - 1) % 64].buf)
 
   def test_a_stale_frame_is_forgotten_for_good(self):
     self.ask(2)
