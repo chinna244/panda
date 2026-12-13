@@ -2,6 +2,7 @@
 #define BOARD_DRIVERS_FDCAN_H
 
 #include "board/drivers/drivers.h"
+#include "board/drivers/race_hw.h"
 
 FDCAN_GlobalTypeDef *cans[PANDA_CAN_CNT] = {FDCAN1, FDCAN2, FDCAN3};
 
@@ -200,7 +201,11 @@ static void can_rx(uint8_t can_number) {
     mpu_safety_open();
     int bus_fwd_num = safety_fwd_hook(bus_number, to_push.addr);
     safety_rx_invalid += safety_rx_hook(&to_push) ? 0U : 1U;
+    const RaceSlot *race_slot = safety_race_slot();
+    const ShadowSlot *shadow_slot = safety_shadow_slot();
     mpu_safety_close();
+    race_rx(race_slot, &to_push, bus_number);
+    shadow_rx(shadow_slot, &to_push, bus_number);
     if (bus_fwd_num >= 0) {
       CANPacket_t to_send;
 
@@ -247,13 +252,13 @@ static void can_rx(uint8_t can_number) {
 }
 
 static void FDCAN1_IT0_IRQ_Handler(void) { can_rx(0); }
-static void FDCAN1_IT1_IRQ_Handler(void) { process_can(0); }
+static void FDCAN1_IT1_IRQ_Handler(void) { race_tx_complete(0); process_can(0); }
 
 static void FDCAN2_IT0_IRQ_Handler(void) { can_rx(1); }
-static void FDCAN2_IT1_IRQ_Handler(void) { process_can(1); }
+static void FDCAN2_IT1_IRQ_Handler(void) { race_tx_complete(1); process_can(1); }
 
 static void FDCAN3_IT0_IRQ_Handler(void) { can_rx(2);  }
-static void FDCAN3_IT1_IRQ_Handler(void) { process_can(2); }
+static void FDCAN3_IT1_IRQ_Handler(void) { race_tx_complete(2); process_can(2); }
 
 bool can_init(uint8_t can_number) {
   bool ret = false;
@@ -268,6 +273,7 @@ bool can_init(uint8_t can_number) {
   if (can_number != 0xffU) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
     ret &= can_set_speed(can_number);
+    race_hw_init(can_number);
     ret &= llcan_init(FDCANx);
     // in case there are queued up messages
     process_can(can_number);
