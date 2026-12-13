@@ -25,13 +25,11 @@
 //
 // Files: this one holds openpilot's frame and fires the race frame (racing, below); race_timing.h
 // measures frames and tracks schedules; race_bus_hold.h is the arbitration hold; race_shadow.h the
-// shadow slot; race_probe.h the bench calibration and the USB requests; race_hw.h the FDCAN side;
-// race_declarations.h what they share.
+// shadow slot; race_hw.h the FDCAN side; race_declarations.h what they share.
 
 #include "board/drivers/drivers.h"
 #include "board/drivers/race_declarations.h"
 #include "board/drivers/race_timing.h"
-#include "board/drivers/race_probe.h"
 #include "board/drivers/race_bus_hold.h"
 #include "board/drivers/race_shadow.h"
 
@@ -79,11 +77,7 @@ static void race_fire(const RaceSlot *slot, const CANPacket_t *stock, uint32_t n
       op_age = slot->max_age_us;
     }
   }
-  bool skip = race_probe.active && (race_probe.skip > 0U);
-  if (skip) {
-    race_probe.skip -= 1U;
-  }
-  if (race_op_held && (race_live || !race_op_stale) && !skip) {
+  if (race_op_held && (race_live || !race_op_stale)) {
     CANPacket_t out = *stock;
     mpu_safety_open();
     built = safety_race_build(stock, &race_op, op_age, &out);
@@ -127,7 +121,7 @@ void race_tx_done(uint8_t buf, uint32_t now) {
 // The sender's frame: fire (at once, or on the timer), then track its schedule and plan the next
 // hold. Firing comes first so nothing else queues ahead of ours meanwhile.
 static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_number, uint32_t now) {
-  uint32_t delay_us = race_probe.active ? race_probe.delay_us : slot->delay_us;
+  uint32_t delay_us = slot->delay_us;
   uint32_t dur = race_frame_us(rx, bus_number);
   bool delayed = race_hold_stop(slot, now, now - dur, dur);
   if ((delay_us == 0U) || (slot->period_us == 0U)) {
@@ -155,12 +149,9 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
   }
 }
 
-// set_safety_mode: back to power-up, so nothing learned or held under the old mode carries over
-// (the calibration tool sets its overrides after the mode).
+// set_safety_mode: back to power-up, so nothing learned or held under the old mode carries over.
 void race_reset(void) {
   ENTER_CRITICAL();
-  race_probe.active = false;
-  race_probe.skip = 0U;
   (void)memset(&race_sender, 0, sizeof(race_sender));
   (void)memset(&race_beacon, 0, sizeof(race_beacon));
   (void)memset(&race_telemetry, 0, sizeof(race_telemetry));
@@ -183,10 +174,6 @@ static void race_rx(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_num
   race_cur_slot = slot;
   if (slot != NULL) {
     uint32_t now = microsecond_timer_get();
-    if (!slot->probe) {
-      race_probe.active = false;
-    }
-    race_telemetry.probe = race_probe.active ? 1U : 0U;
     if (race_is(slot, rx, bus_number, slot->addr)) {
       race_rx_sender(slot, rx, bus_number, now);
     } else if ((slot->period_us != 0U) && race_is(slot, rx, bus_number, slot->beacon_addr)) {
@@ -206,6 +193,16 @@ static void race_rx(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_num
     race_hold_armed = false;
     race_fire_pending = false;
   }
+}
+
+// USB request 0xa9 (main_comms.h): the telemetry from byte offset on; returns the response length.
+uint32_t race_telemetry_read(uint16_t offset, uint8_t *resp) {
+  uint32_t resp_len = 0U;
+  if (offset < sizeof(race_telemetry)) {
+    resp_len = MIN(sizeof(race_telemetry) - offset, USBPACKET_MAX_SIZE);
+    (void)memcpy(resp, &((uint8_t *)&race_telemetry)[offset], resp_len);
+  }
+  return resp_len;
 }
 
 #endif  // BOARD_DRIVERS_RACE_H

@@ -25,12 +25,10 @@ uint32_t race_hw_errors(uint8_t bus);  // bus errors counted so far
 void race_timer_fire(void);
 void race_timer_hold(void);
 void race_tx_done(uint8_t buf, uint32_t now);
-void race_probe_set(uint32_t delay_us, uint8_t hold_mode);
-void race_probe_skip(uint32_t fires);
 void race_reset(void);
-uint32_t race_comms(uint8_t request, uint16_t param1, uint8_t *resp);
+uint32_t race_telemetry_read(uint16_t offset, uint8_t *resp);
 
-// What the race is doing, for the race telemetry request (0xa9) and the calibration tool.
+// What the race is doing, for the race telemetry request (0xa9).
 typedef struct __attribute__((packed)) {
   uint32_t seq;            // sender frames seen
   uint32_t fires;          // frames built for the slot
@@ -52,9 +50,8 @@ typedef struct __attribute__((packed)) {
   uint32_t hold_t0;        // the last hold: when its timer ran,
   uint32_t hold_last;      // and when its last frame left the bus
   uint8_t hold_due;        // the next sender frame gets a hold
-  uint8_t probe;           // calibration overrides active
   uint8_t hold_paused;     // holds are off after a bus error
-  uint8_t pad;
+  uint8_t pad[2];
 } race_telemetry_t;
 extern race_telemetry_t race_telemetry;
 
