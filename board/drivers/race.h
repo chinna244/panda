@@ -9,6 +9,7 @@
 // so the mode can hand back gently instead of letting the sender's own command jump in; once a
 // cycle builds nothing, only a fresh frame races again. The sent frame comes back to openpilot as
 // its TX echo. A mode without a slot changes nothing here.
+// For a safety review: SAFETY.md at the root of opendbc (what the race does, and what looks off).
 //
 // Arbitration hold (slot period_us != 0). A receiver that does not check each frame as it arrives
 // but reads the newest one on its own schedule (the Mitsubishi Mazda PCM: once per 20 ms) can read
