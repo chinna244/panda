@@ -6,7 +6,7 @@
 #include "board/drivers/race_declarations.h"
 #include "board/drivers/race_timing.h"
 
-// The arbitration hold (slot period_us != 0, the Mitsubishi PCM only): hold frames keep the bus
+// The arbitration hold (slot period_us != 0): hold frames keep the bus
 // from just before the sender's frame until the receiver's beacon. See the overview in race.h.
 
 // ---- the hold
