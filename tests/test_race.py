@@ -20,8 +20,7 @@ from panda.tests.libpanda import libpanda_py
 lib = libpanda_py.libpanda
 CANPacket = libpanda_py.CANPacket
 
-RADAR_RACE, PCM_HOLD, RACE_PROBE = (f.value for f in (MazdaSafetyFlags.RADAR_RACE, MazdaSafetyFlags.PCM_HOLD,
-                                                     MazdaSafetyFlags.RACE_PROBE))
+RADAR_RACE = MazdaSafetyFlags.RADAR_RACE.value  # the race always holds the bus (the slot's period_us)
 CRZ_INFO, CRZ_CTRL, ENGINE = 0x21B, 0x21C, 0xFD
 HOLD_ID = 0x21A << 18
 PERIOD = 20000
@@ -42,8 +41,7 @@ for name, argtypes, restype in (
   ("race_test_set_state", [ctypes.c_bool, ctypes.c_bool], None),
   ("race_test_reset", [], None),
   ("race_timer_hold", [], None),
-  ("race_probe_set", [ctypes.c_uint32, ctypes.c_uint8], None),
-  ("race_probe_skip", [ctypes.c_uint32], None),
+  ("race_telemetry_read", [ctypes.c_uint16, ctypes.c_char_p], ctypes.c_uint32),
 ):
   getattr(lib, name).argtypes = argtypes
   getattr(lib, name).restype = restype
@@ -60,7 +58,7 @@ class Telemetry(ctypes.LittleEndianStructure):
                                                "sender_end", "ours_end", "beacon_start", "sender_next", "beacon_next",
                                                "sender_per_q8", "beacon_per_q8", "gap_us", "hold_frames", "hold_done",
                                                "bus_errors", "hold_t0", "hold_last")] + \
-             [(n, ctypes.c_uint8) for n in ("hold_due", "probe", "hold_paused", "pad")]
+             [(n, ctypes.c_uint8) for n in ("hold_due", "hold_paused", "pad0", "pad1")]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")
@@ -103,6 +101,7 @@ class Bus:
     self.held = []         # cycles a hold ran in
     self.hold_frames = []  # per hold
     self.stray = 0         # hold frames still pending once 0xFD was seen
+    self.ours_late = []    # per cycle: from the radar's frame being due to ours ending
 
   def at(self, t):
     timer.value = int(t) & 0xFFFFFFFF
@@ -167,6 +166,7 @@ class Bus:
         ours_end = t + OURS_US
         self.at(ours_end)
         lib.race_test_tx_done(0, ours_end)
+        self.ours_late.append(ours_end - radar)
         t = ours_end + 6
       elif radar_end is not None and beacon_end is not None and (ours_end is not None or not self.sent):
         break
@@ -193,19 +193,22 @@ def configure(param, allowed=True, moving=True):
 
 class TestRace(unittest.TestCase):
   def setUp(self):
-    configure(RADAR_RACE | PCM_HOLD)
+    configure(RADAR_RACE)
 
   def run_bus(self, bus, cycles, start=0, **kw):
     for n in range(start, cycles):
       self.assertEqual(1, bus.cycle(n, **kw))  # our frame after every radar frame
 
-  def test_denso_slot_never_holds(self):
-    configure(RADAR_RACE)
+  def test_a_denso_pcm_still_takes_ours_under_the_hold(self):
+    # A Denso PCM takes any CRZ_INFO that follows the radar's before its next (up to ~12 ms); it gets the hold
+    # too (opendbc mazda_race_slot). Worst phase: the radar's frame due just ahead of 0xFD, held every cycle.
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
-    self.run_bus(bus, 200)
-    self.assertEqual(0, tel.holds)
-    self.assertEqual(0, timer_armed[1])
-    self.assertGreater(len(bus.stale), 100)  # this bus would freeze a PCM that reads on a schedule
+    self.run_bus(bus, 200)  # ours after every radar frame, with the radar's counter + 1
+    self.assertGreater(len(bus.held), 100)
+    self.assertEqual(200, len(bus.ours_late))
+    self.assertLess(max(bus.ours_late), 4000 + BURST_US + RADAR_US + OURS_LATENCY_US + OURS_US)
+    self.assertLess(max(bus.ours_late), 12000)
+    self.assertEqual(0, bus.stray)
 
   def test_holds_a_radar_frame_due_just_ahead_of_the_beacon(self):
     # The radar's frame is due to end 100 us before 0xFD: unheld it gets in ahead of the PCM's
@@ -226,11 +229,6 @@ class TestRace(unittest.TestCase):
     # (its interrupt's latency, 250 us on every other cycle here) and the radar gets in first.
     def late(n):
       return 250 * (n % 2)
-    configure(RADAR_RACE)  # unheld
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR - 100, beacon_late=late)
-    self.run_bus(bus, 100)
-    self.assertEqual(50, len(bus.stale))
-    configure(RADAR_RACE | PCM_HOLD)
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR - 100, beacon_late=late)
     self.run_bus(bus, 400)
     self.assertGreater(tel.holds, 200)
@@ -241,7 +239,7 @@ class TestRace(unittest.TestCase):
                          ("the burst keeps the radar's frame anyway", RADAR - 1000),
                          ("half a period apart", RADAR + 10000)):
       with self.subTest(name):
-        configure(RADAR_RACE | PCM_HOLD)
+        configure(RADAR_RACE)
         bus = Bus(self, radar_phase=RADAR, beacon_phase=beacon)
         self.run_bus(bus, 300)
         self.assertEqual(0, tel.holds)
@@ -259,20 +257,16 @@ class TestRace(unittest.TestCase):
     self.assertLess(tel.hold_misses, 5)
     self.assertLess(abs(tel.sender_per_q8 / 256 - (PERIOD - 0.5)), 0.05)
 
-  def test_probe_overrides_need_the_probe_slot(self):
+  def test_telemetry_read(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
-    lib.race_probe_set(0, 1)  # never hold: refused without RACE_PROBE
     self.run_bus(bus, 100)
-    self.assertGreater(tel.holds, 0)
-    self.assertEqual(0, tel.probe)
-
-  def test_probe_can_switch_the_hold_off(self):
-    configure(RADAR_RACE | PCM_HOLD | RACE_PROBE, allowed=False, moving=False)
-    lib.race_probe_set(0, 1)
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
-    self.run_bus(bus, 100, op_accel_raw=4095 + 300, radar_active=False)  # parked, radar's ACC off
-    self.assertEqual(1, tel.probe)
-    self.assertEqual(0, tel.holds)
+    size, packet = ctypes.sizeof(Telemetry), 64  # read in USB packets, from an offset
+    buf = ctypes.create_string_buffer(packet)
+    for offset in (0, 32, size - 1):
+      n = min(size - offset, packet)
+      self.assertEqual(n, lib.race_telemetry_read(offset, buf))
+      self.assertEqual(bytes(tel)[offset:offset + n], buf.raw[:n])
+    self.assertEqual(0, lib.race_telemetry_read(size, buf))
 
   def test_a_bus_error_pauses_the_holds(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
@@ -306,23 +300,6 @@ class TestRace(unittest.TestCase):
       self.assertLess(frames, 24)
     self.assertLessEqual(frames * (HOLD_US + 6), 4000)
 
-  def test_probe_skips_a_fire(self):
-    configure(RADAR_RACE | PCM_HOLD | RACE_PROBE, allowed=False, moving=False)
-    lib.race_probe_set(0, 1)
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
-    sent = []
-    for n in range(40):
-      if n == 20:
-        lib.race_probe_skip(1)
-      sent.append(bus.cycle(n, op_accel_raw=4095 + 300, radar_active=False))
-    self.assertEqual([1] * 20 + [0] + [1] * 19, sent)
-
-  def test_probe_skip_needs_the_probe(self):
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
-    self.run_bus(bus, 10)
-    lib.race_probe_skip(5)
-    self.run_bus(bus, 20, start=10)
-
 
 RACE_BUF_SHADOW = 3
 SHADOW_MAX_AGE_US = 250_000
@@ -342,7 +319,7 @@ class TestShadow(unittest.TestCase):
   built is the mode's (opendbc test_mazda.py); these test the plumbing."""
 
   def setUp(self):
-    self.configure(RADAR_RACE | PCM_HOLD)
+    self.configure(RADAR_RACE)
 
   def configure(self, param):
     configure(param)
@@ -416,14 +393,14 @@ class TestShadow(unittest.TestCase):
 
   def test_a_mode_change_forgets_the_frame(self):
     self.ask(2)
-    self.configure(RADAR_RACE | PCM_HOLD)
+    self.configure(RADAR_RACE)
     self.assertIsNone(self.radar(0))
 
   def test_leaving_the_race_forgets_the_frame(self):
     self.ask(2)
     self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, 0))
     self.assertIsNone(self.radar(0))
-    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, RADAR_RACE | PCM_HOLD))
+    self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, RADAR_RACE))
     lib.race_test_set_state(True, True)
     self.assertIsNone(self.radar(0))
 
