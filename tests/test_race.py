@@ -20,7 +20,7 @@ from panda.tests.libpanda import libpanda_py
 lib = libpanda_py.libpanda
 CANPacket = libpanda_py.CANPacket
 
-RADAR_RACE = MazdaSafetyFlags.RADAR_RACE.value  # the race always holds the bus (the slot's period_us)
+RADAR_RACE, RACE_PROBE = (f.value for f in (MazdaSafetyFlags.RADAR_RACE, MazdaSafetyFlags.RACE_PROBE))  # the race always holds
 CRZ_INFO, CRZ_CTRL, ENGINE = 0x21B, 0x21C, 0xFD
 HOLD_ID = 0x21A << 18
 PERIOD = 20000
@@ -41,7 +41,8 @@ for name, argtypes, restype in (
   ("race_test_set_state", [ctypes.c_bool, ctypes.c_bool], None),
   ("race_test_reset", [], None),
   ("race_timer_hold", [], None),
-  ("race_telemetry_read", [ctypes.c_uint16, ctypes.c_char_p], ctypes.c_uint32),
+  ("race_probe_set", [ctypes.c_uint32, ctypes.c_uint8], None),
+  ("race_probe_skip", [ctypes.c_uint32], None),
 ):
   getattr(lib, name).argtypes = argtypes
   getattr(lib, name).restype = restype
@@ -58,7 +59,7 @@ class Telemetry(ctypes.LittleEndianStructure):
                                                "sender_end", "ours_end", "beacon_start", "sender_next", "beacon_next",
                                                "sender_per_q8", "beacon_per_q8", "gap_us", "hold_frames", "hold_done",
                                                "bus_errors", "hold_t0", "hold_last")] + \
-             [(n, ctypes.c_uint8) for n in ("hold_due", "hold_paused", "pad0", "pad1")]
+             [(n, ctypes.c_uint8) for n in ("hold_due", "hold_paused", "probe", "pad")]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")
@@ -257,16 +258,20 @@ class TestRace(unittest.TestCase):
     self.assertLess(tel.hold_misses, 5)
     self.assertLess(abs(tel.sender_per_q8 / 256 - (PERIOD - 0.5)), 0.05)
 
-  def test_telemetry_read(self):
+  def test_probe_overrides_need_the_probe_slot(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
+    lib.race_probe_set(0, 1)  # never hold: refused without RACE_PROBE
     self.run_bus(bus, 100)
-    size, packet = ctypes.sizeof(Telemetry), 64  # read in USB packets, from an offset
-    buf = ctypes.create_string_buffer(packet)
-    for offset in (0, 32, size - 1):
-      n = min(size - offset, packet)
-      self.assertEqual(n, lib.race_telemetry_read(offset, buf))
-      self.assertEqual(bytes(tel)[offset:offset + n], buf.raw[:n])
-    self.assertEqual(0, lib.race_telemetry_read(size, buf))
+    self.assertGreater(tel.holds, 0)
+    self.assertEqual(0, tel.probe)
+
+  def test_probe_can_switch_the_hold_off(self):
+    configure(RADAR_RACE | RACE_PROBE, allowed=False, moving=False)
+    lib.race_probe_set(0, 1)
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
+    self.run_bus(bus, 100, op_accel_raw=4095 + 300, radar_active=False)  # parked, radar's ACC off
+    self.assertEqual(1, tel.probe)
+    self.assertEqual(0, tel.holds)
 
   def test_a_bus_error_pauses_the_holds(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
@@ -299,6 +304,23 @@ class TestRace(unittest.TestCase):
       frames += 1
       self.assertLess(frames, 24)
     self.assertLessEqual(frames * (HOLD_US + 6), 4000)
+
+  def test_probe_skips_a_fire(self):
+    configure(RADAR_RACE | RACE_PROBE, allowed=False, moving=False)
+    lib.race_probe_set(0, 1)
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
+    sent = []
+    for n in range(40):
+      if n == 20:
+        lib.race_probe_skip(1)
+      sent.append(bus.cycle(n, op_accel_raw=4095 + 300, radar_active=False))
+    self.assertEqual([1] * 20 + [0] + [1] * 19, sent)
+
+  def test_probe_skip_needs_the_probe(self):
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
+    self.run_bus(bus, 10)
+    lib.race_probe_skip(5)
+    self.run_bus(bus, 20, start=10)
 
 
 RACE_BUF_SHADOW = 3
