@@ -51,7 +51,9 @@
 #define RACE_CAL_DONE_US 120      // the read is placed once bounded this closely
 #define RACE_CAL_COARSE_US 600    // and as closely as this will do when no placement can do better
 #define RACE_CAL_VERIFY_US 150    // the last two placements end this far either side of the bounds
-#define RACE_CAL_BAND_US 40       // the sender's frame may end this far into the bounds and still count as below them
+#define RACE_CAL_BAND_US 40       // the sender's frame may end this far into the bounds and still count as below them:
+#define RACE_CAL_JITTER_US 1000   // its earliest end of a placement, when the bus has it land no further apart than this.
+                                  // What that leaves unlooked at is right behind its frame, where ours cannot go anyway
 #define RACE_CAL_QUEUE_US 200     // from the fire to our frame's start on a free bus
 #define RACE_CAL_BLOCK_US 300      // our frame ending this much later than aimed was kept off the bus there
 #define RACE_CAL_TAIL_US 150      // our frame is aimed to end at least this long before the sender's next starts
@@ -377,6 +379,8 @@ static void race_cal_judge(const RaceSlot *slot) {
   uint8_t out = RACE_CAL_OUT_MIXED;
   // what is left to place a frame in: the bounds, up to where the bus is busy
   int32_t span = MIN(race_cal.hi, race_cal.top) - race_cal.lo;
+  // the sender's frame was below the bounds: a read the echo did not lose to is past ours
+  bool below = (race_cal.a_min <= (race_cal.lo + RACE_CAL_BAND_US)) && ((race_cal.a_max - race_cal.a_min) <= RACE_CAL_JITTER_US);
   race_cal.drops = 0U;
   if (race_cal.stale == n) {
     out = RACE_CAL_OUT_STALE;
@@ -403,7 +407,7 @@ static void race_cal_judge(const RaceSlot *slot) {
       race_cal.ever_stale = true;
       race_cal.lo = MAX(race_cal.lo, race_cal.a_min);
       race_cal.hi = MIN(race_cal.hi, race_cal.c_max);
-    } else if (race_cal.a_max <= (race_cal.lo + RACE_CAL_BAND_US)) {
+    } else if (below) {
       race_cal.lo = MAX(race_cal.lo, race_cal.c_min);
     } else if (race_cal.c_min >= race_cal.hi) {
       race_cal.hi = MIN(race_cal.hi, race_cal.a_max);
@@ -442,7 +446,7 @@ static void race_cal_judge(const RaceSlot *slot) {
     }
   } else {
     // ours done after the read, the sender's frame before it: the echo stands still
-    bool placed = (race_cal.c_min >= race_cal.hi) && (race_cal.a_max <= (race_cal.lo + RACE_CAL_BAND_US));
+    bool placed = (race_cal.c_min >= race_cal.hi) && below;
     if (!placed) {
       race_cal_unresolved(slot);  // ours cannot end past the bounds: they end at the sender's frame
     } else if (out != RACE_CAL_OUT_FRESH) {

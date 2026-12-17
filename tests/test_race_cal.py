@@ -14,6 +14,7 @@ import ctypes
 import glob
 import json
 import os
+import random
 import unittest
 
 from opendbc.car.mazda.mazdacan import race_read_wave
@@ -48,7 +49,7 @@ class Car:
   (stale), and frames of ours pending as the radar's next came due (meets: two senders of one ID)."""
 
   def __init__(self, test, radar_phase, beacon_phase, read=1000, radar_per=PERIOD, beacon_per=PERIOD, op_per=PERIOD,
-               echo_lag=3, burst_us=BURST_US, echo=True, train_us=0, echo_every=ECHO_EVERY):
+               echo_lag=3, burst_us=BURST_US, echo=True, train_us=0, echo_every=ECHO_EVERY, radar_jitter=0, seed=0):
     self.test = test
     self.read_us, self.echo_lag, self.burst_us, self.echo, self.train_us = read, echo_lag, burst_us, echo, train_us
     self.radar_per, self.beacon_per, self.op_per = radar_per, beacon_per, op_per
@@ -57,6 +58,7 @@ class Car:
     self.read_due = beacon_phase + (read if read is not None else 0)
     self.echo_due = beacon_phase + ECHO_AT
     self.echo_every, self.echo_renew, self.echo_raw = echo_every, 0, IDLE_RAW   # the value in CRZ_EVENTS, and when it is next renewed
+    self.radar_jitter, self.radar_late, self.rng = radar_jitter, 0, random.Random(seed)   # the bus keeps the radar's frame back, up to this
     self.driving = False     # the radar's cruise is on and openpilot commands
     self.asking = True       # openpilot sends its request
     self.op_n = 0
@@ -199,7 +201,9 @@ class Car:
         self.pending["radar"] = True
         if self.train_us:
           self.pending["train"] = True
-        self.radar_due += self.radar_per
+        late = self.rng.randint(0, self.radar_jitter) if self.radar_jitter else 0
+        self.radar_due += self.radar_per + late - self.radar_late
+        self.radar_late = late
       elif what == "read":
         self.pcm_read()
         self.read_due += self.beacon_per
@@ -294,6 +298,23 @@ class TestRaceCal(unittest.TestCase):
         self.measure(car, cycles=3000)
         self.assert_timed(-8930)
         self.assertIn(tel.cal_renew, renew)
+
+  def test_the_radars_frame_kept_back_by_the_bus_costs_no_placements(self):
+    # the owner's car (drive 000001fa): other traffic has the radar's frame end up to 0.8 ms apart from one
+    # cycle to the next. A placement the echo followed was thrown away unless the radar's frame ended within
+    # 40 us of the bounds, and the same one was placed ten times over: 21 placements and 10 s for a burst.
+    for read, tick, steps in ((1000, 7436, 9), (-8930, 12000, 11)):
+      for seed in range(4):
+        with self.subTest(read=read, seed=seed):
+          configure()
+          car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + tick, read=read, radar_jitter=800, seed=seed)
+          cycles = self.measure(car)
+          if read > 0:
+            self.assertEqual((DONE, MEASURED, READ_BURST), (tel.cal_state, tel.cal_source, tel.read))
+          else:
+            self.assert_timed(read, within=400)
+          self.assertLessEqual(tel.cal_steps, steps + 2)
+          self.assertLess(cycles, 350)
 
   def test_every_stop_measures_again(self):
     # the read in use stays through the next stop's measurement, and a read that has moved is followed
