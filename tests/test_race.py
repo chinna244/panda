@@ -65,7 +65,8 @@ class Telemetry(ctypes.LittleEndianStructure):
              [("read_moves", ctypes.c_uint32), ("read_phase", ctypes.c_uint32)] + \
              [(n, ctypes.c_uint8) for n in ("cal_state", "cal_source", "cal_why", "cal_tries")] + \
              [("cal_lo", ctypes.c_uint32), ("cal_width", ctypes.c_uint32), ("cal_steps", ctypes.c_uint16),
-              ("cal_lag", ctypes.c_uint8), ("cal_seen", ctypes.c_uint8)]
+              ("cal_lag", ctypes.c_uint8), ("cal_seen", ctypes.c_uint8), ("cal_renew", ctypes.c_uint8),
+              ("cal_runs", ctypes.c_uint8), ("cal_pad", ctypes.c_uint16)]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")

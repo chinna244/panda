@@ -11,6 +11,9 @@ Denso does) and reports what it took in CRZ_EVENTS a few cycles later, the panda
 whenever the panda queues it. The lowest ID pending goes next.
 """
 import ctypes
+import glob
+import json
+import os
 import unittest
 
 from opendbc.car.mazda.mazdacan import race_read_wave
@@ -68,6 +71,7 @@ class Car:
     self.buf = None          # the newest frame: (raw, repeat, ours),
     self.taken = IDLE_RAW    # the accel it has,
     self.echoes = []         # and the ones CRZ_EVENTS has still to report
+    self.echo_log = []       # the echo bytes sent
     self.stale = self.meets = self.sent = self.holds = self.dropped = 0
     self.ours_end = []       # our frames: (end, after the radar's frame's end)
     self.radar_end = 0
@@ -215,6 +219,7 @@ class Car:
             self.echo_raw = raw
             self.echo_renew = self.now + self.echo_every - 1000
           dat[3] = max(0, min(255, round(self.echo_raw / 1024 * 31.75))) if self.echo else 0x55
+          self.echo_log.append(dat[3])
           self.rx(CRZ_EVENTS, bytes(dat))
         self.echo_due += self.beacon_per
       elif what != "free":
@@ -276,7 +281,85 @@ class TestRaceCal(unittest.TestCase):
           car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=read, echo_every=every)
           cycles = self.measure(car)
           self.assert_timed(read)
-          self.assertLess(cycles, 300)  # 6 s, 2 s of it the schedules locking
+          self.assertLess(cycles, 330)  # 6.6 s, 2 s of it the schedules locking, 0.8 s the rhythm
+          self.assertEqual(1 if every == PERIOD else 3, tel.cal_renew)
+
+  def test_the_echos_rhythm_is_measured_not_assumed(self):
+    # a receiver that renews its echo only every 100 ms, or 160 ms: slower to measure, the same answer. The
+    # rhythm is counted over 30 frames, so a slow one comes out a little long, which only waits longer
+    for every, renew in ((100000, (5,)), (160000, (8, 9, 10))):
+      with self.subTest(every=every):
+        configure()
+        car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=-8930, echo_every=every)
+        self.measure(car, cycles=3000)
+        self.assert_timed(-8930)
+        self.assertIn(tel.cal_renew, renew)
+
+  def test_every_stop_measures_again(self):
+    # the read in use stays through the next stop's measurement, and a read that has moved is followed
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=-8930)
+    self.measure(car)
+    self.assert_timed(-8930)
+    self.assertEqual(1, tel.cal_runs)
+    car.run(100)  # still at that stop: nothing more
+    self.assertEqual((DONE, 1), (tel.cal_state, tel.cal_runs))
+    self.assertEqual(0, self.race(car))
+    self.assertEqual((NEEDED, MEASURED, READ_TIMED), (tel.cal_state, tel.cal_source, tel.read))
+    car.read_due += 5000  # the PCM reads 5 ms later than it did
+    car.drive(False)
+    self.measure(car)
+    self.assert_timed(-3930)
+    self.assertEqual(2, tel.cal_runs)
+    self.assertEqual(0, self.race(car))
+
+  def test_stops_measured_in_one_drive_are_limited(self):
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=-8930)
+    for _ in range(8):
+      self.measure(car)
+      car.drive()
+      car.run(20)
+      car.drive(False)
+    self.assertEqual((DONE, 6), (tel.cal_state, tel.cal_runs))
+    sent = car.sent
+    car.run(100)
+    self.assertEqual(sent, car.sent)
+
+  def test_no_echo_at_one_stop_is_tried_again_at_the_next(self):
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=-8930, echo=False)
+    self.measure(car, cycles=3000)
+    self.assertEqual((FAILED, 1, 3, 1), (tel.cal_state, tel.cal_why, tel.cal_tries, tel.cal_runs))
+    car.drive()
+    car.run(100)
+    car.drive(False)
+    car.echo = True
+    self.measure(car)
+    self.assert_timed(-8930)
+
+  def test_the_cars_we_have_captured(self):
+    # tests/race_captures: what a real PCM's echo did under our requests (race_probe/capture.py writes them).
+    # The simulated PCM has to show the same rhythm, and the measurement has to get that car's answer.
+    kinds = {"burst": (READ_BURST, 1000), "timed": (READ_TIMED, -8930)}
+    for path in sorted(glob.glob(os.path.join(os.path.dirname(__file__), "race_captures", "*.json"))):
+      with self.subTest(capture=os.path.basename(path)):
+        with open(path) as f:
+          cap = json.load(f)
+        runs = {int(k): v for k, v in cap["echo_runs"].items()}
+        every = round(sum(k * v for k, v in runs.items()) / sum(runs.values()) * cap["frame_us"] / 1000) * 1000
+        kind, read = kinds[cap["read"]]
+        configure()
+        car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=read, echo_every=every)
+        car.run(40 + 8 + 30)  # the schedules lock, then the rhythm: the echo follows ours
+        seen, n = [], 1
+        for a, b in zip(car.echo_log[-30:], car.echo_log[-29:], strict=False):
+          if a == b:
+            n += 1
+          else:
+            seen.append(n)
+            n = 1
+        seen = set(seen[1:])  # the first began before the window
+        self.assertTrue(seen and seen <= set(runs) | {max(runs) + 1}, (seen, runs))
+        self.measure(car)
+        self.assertEqual((DONE, MEASURED, kind), (tel.cal_state, tel.cal_source, tel.read))
 
   def test_places_the_read_wherever_the_radar_is(self):
     # every read the PX2G can start with but the burst's, and two it cannot, against the radar's frame at

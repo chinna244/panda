@@ -68,12 +68,16 @@ typedef struct __attribute__((packed)) {
   uint16_t cal_steps;      // placements of our frame it took
   uint8_t cal_lag;         // the most sender frames from a placement to the echo that answered it
   uint8_t cal_seen;        // a placement of ours lost the read: the receiver does read on its own clock
+  // appended again: readers of 104 bytes stay right
+  uint8_t cal_renew;       // echo frames from one renewal of the echoed value to the next, as measured
+  uint8_t cal_runs;        // measurements ended under this mode, with an answer or without: one a stop
+  uint16_t cal_pad;
 } race_telemetry_t;
 #define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
 #define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores
 #define RACE_CAL_SWEEP 2U    // measuring
-#define RACE_CAL_DONE 3U     // the read in use is measured
-#define RACE_CAL_FAILED 4U   // given up for this mode: the hold is the burst's, and race_read.h the backstop
+#define RACE_CAL_DONE 3U     // the read in use is measured, at the last stop
+#define RACE_CAL_FAILED 4U   // given up at this stop: the hold is as it was, and race_read.h the backstop
 #define RACE_CAL_SRC_NONE 0U
 #define RACE_CAL_SRC_MEASURED 1U
 #define RACE_CAL_SRC_SEED 2U   // handed over by openpilot (request 0xad)

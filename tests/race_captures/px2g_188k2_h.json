@@ -1,0 +1,9 @@
+{
+  "pcm": "PX2G-188K2-H",
+  "car": "MAZDA_CX5_2022",
+  "drive": "000001f8--2c730162dd--0, 9.3 to 12.6 s: parked, cruise off, 136 read requests",
+  "frame_us": 20000,
+  "echo_runs": {"2": 28, "3": 29, "5": 1},
+  "read": "burst",
+  "note": "echo frames in a row with one value while the echo followed our requests. The first build judged frame by frame and gave up with noEcho; the next measured burst (lo 163, width 3713)."
+}
