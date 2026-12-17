@@ -37,8 +37,10 @@
 // race_read.h still watches every race for a read that is not where this put it.
 
 #define RACE_CAL_SETTLE 8U        // sender frames after a placement before its echo is judged
-#define RACE_CAL_JUDGE 8U         // echoes judged for a placement
-#define RACE_CAL_FRESH_MAX 2U     // of those, the most that may not move while the echo follows ours
+#define RACE_CAL_JUDGE 6U         // answers judged for a placement: the echo moving, or standing still this long
+#define RACE_CAL_STILL 6U         // echo frames. A PX2G renews its echo every 50 ms, in every second or third frame,
+                                  // and a request that turns around between two of those shows the same value twice
+#define RACE_CAL_FRESH_MAX 1U     // of those answers, the most that may be still while the echo follows ours
 #define RACE_CAL_DONE_US 120      // the read is placed once bounded this closely
 #define RACE_CAL_COARSE_US 600    // and as closely as this will do when no placement can do better
 #define RACE_CAL_VERIFY_US 150    // the last two placements end this far either side of the bounds
@@ -84,6 +86,7 @@ typedef struct {
   uint32_t other;   // moved, but to nothing of ours
   uint8_t echo_prev;
   bool echo_known;
+  uint32_t still;   // echo frames since it last moved, up to an answer
   uint8_t prev;     // the last placement's outcome
   uint32_t flip;    // frames of ours into this placement when the echo first answered the other way; 0: not yet
   uint8_t stage;
@@ -126,6 +129,7 @@ static void race_cal_place(int32_t target) {
   race_cal.fresh = 0U;
   race_cal.stale = 0U;
   race_cal.other = 0U;
+  race_cal.still = 0U;
   race_cal.flip = 0U;
   race_cal.steps += 1U;
   race_telemetry.cal_steps = (uint16_t)MIN(race_cal.steps, 0xFFFFU);
@@ -441,13 +445,22 @@ static void race_cal_echo(const RaceSlot *slot, const CANPacket_t *echo) {
     uint8_t value = echo->data[slot->echo_byte & 0x7U];
     bool moved = race_cal.echo_known && (value != race_cal.echo_prev);
     uint8_t kind = RACE_CAL_OUT_STALE;
+    bool answer = true;
     if (moved) {
       kind = race_read_ours(echo) ? RACE_CAL_OUT_FRESH : RACE_CAL_OUT_NONE;
+      race_cal.still = 0U;
+    } else {
+      // the receiver need not renew its echo in every frame: only this many unmoved say it stands still
+      race_cal.still += 1U;
+      answer = race_cal.still >= RACE_CAL_STILL;
+      if (answer) {
+        race_cal.still = 0U;
+      }
     }
     bool known = race_cal.echo_known;
     race_cal.echo_prev = value;
     race_cal.echo_known = true;
-    if (known && (race_cal.cycles > 0U)) {
+    if (known && answer && (race_cal.cycles > 0U)) {
       // the first echo that answers the placement the other way: how far it trails (race_cal_judge)
       if ((race_cal.flip == 0U) && (kind != RACE_CAL_OUT_NONE) && (kind != race_cal.prev)) {
         race_cal.flip = race_cal.cycles;
@@ -460,7 +473,9 @@ static void race_cal_echo(const RaceSlot *slot, const CANPacket_t *echo) {
         } else {
           race_cal.other += 1U;
         }
-        if ((race_cal.fresh + race_cal.stale + race_cal.other) >= RACE_CAL_JUDGE) {
+        // the search asks only whether the echo follows ours: that many still say it does not
+        bool decided = (race_cal.stage == RACE_CAL_SEARCH) && (race_cal.stale > RACE_CAL_FRESH_MAX);
+        if (decided || ((race_cal.fresh + race_cal.stale + race_cal.other) >= RACE_CAL_JUDGE)) {
           race_cal_judge(slot);
         }
       }

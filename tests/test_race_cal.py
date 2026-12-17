@@ -24,6 +24,7 @@ from panda.tests.test_race import (BEACON_US, BURST_US, CRZ_EVENTS, CRZ_INFO, EN
 QUEUE_US = 200   # from our frame being queued to its start on a free bus
 GAP_US = 6       # between frames
 ECHO_AT = 7000   # CRZ_EVENTS, after the PCM's tick
+ECHO_EVERY = 50000  # and how often a PX2G renews the accel in it (owner's car, 2026-12-17): every 2nd or 3rd frame
 IDLE_RAW = 4095  # the radar's accel with its cruise off
 READ_BURST, READ_TIMED, READ_NONE = 0, 1, 2
 NEEDED, SWEEP, DONE, FAILED = 1, 2, 3, 4
@@ -44,7 +45,7 @@ class Car:
   (stale), and frames of ours pending as the radar's next came due (meets: two senders of one ID)."""
 
   def __init__(self, test, radar_phase, beacon_phase, read=1000, radar_per=PERIOD, beacon_per=PERIOD, op_per=PERIOD,
-               echo_lag=3, burst_us=BURST_US, echo=True, train_us=0):
+               echo_lag=3, burst_us=BURST_US, echo=True, train_us=0, echo_every=ECHO_EVERY):
     self.test = test
     self.read_us, self.echo_lag, self.burst_us, self.echo, self.train_us = read, echo_lag, burst_us, echo, train_us
     self.radar_per, self.beacon_per, self.op_per = radar_per, beacon_per, op_per
@@ -52,6 +53,7 @@ class Car:
     self.radar_due, self.tick, self.op_due = radar_phase, beacon_phase, radar_phase - 5000
     self.read_due = beacon_phase + (read if read is not None else 0)
     self.echo_due = beacon_phase + ECHO_AT
+    self.echo_every, self.echo_renew, self.echo_raw = echo_every, 0, IDLE_RAW   # the value in CRZ_EVENTS, and when it is next renewed
     self.driving = False     # the radar's cruise is on and openpilot commands
     self.asking = True       # openpilot sends its request
     self.op_n = 0
@@ -208,7 +210,11 @@ class Car:
         self.echoes.append(self.taken)
         if len(self.echoes) > self.echo_lag:
           dat = bytearray(8)
-          dat[3] = max(0, min(255, round(self.echoes.pop(0) / 1024 * 31.75))) if self.echo else 0x55
+          raw = self.echoes.pop(0)
+          if sdiff(self.now, self.echo_renew) >= 0:
+            self.echo_raw = raw
+            self.echo_renew = self.now + self.echo_every - 1000
+          dat[3] = max(0, min(255, round(self.echo_raw / 1024 * 31.75))) if self.echo else 0x55
           self.rx(CRZ_EVENTS, bytes(dat))
         self.echo_due += self.beacon_per
       elif what != "free":
@@ -258,7 +264,19 @@ class TestRaceCal(unittest.TestCase):
     cycles = self.measure(car)
     self.assert_timed(-3930)
     self.assertLess(cycles, 400)  # under 8 s from the radar's first frame, 2 s of it the schedules locking
-    self.assertEqual(4, tel.cal_lag)  # the echo three cycles behind the read
+    self.assertIn(tel.cal_lag, (8, 9, 10))  # the echo three cycles behind the read, renewed every 50 ms, still for six frames
+
+  def test_an_echo_renewed_in_every_frame_or_every_50_ms(self):
+    # the owner's PX2G renews the accel in CRZ_EVENTS every 50 ms: two or three frames in a row show the same
+    # value while it follows ours (drive 000001f8, where frames were judged one by one and it read as no echo)
+    for every in (PERIOD, 50000):
+      for read in (-3930, -8930, -13930):
+        with self.subTest(every=every, read=read):
+          configure()
+          car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=read, echo_every=every)
+          cycles = self.measure(car)
+          self.assert_timed(read)
+          self.assertLess(cycles, 300)  # 6 s, 2 s of it the schedules locking
 
   def test_places_the_read_wherever_the_radar_is(self):
     # every read the PX2G can start with but the burst's, and two it cannot, against the radar's frame at
@@ -272,7 +290,13 @@ class TestRaceCal(unittest.TestCase):
           tick = RADAR + RADAR_US + ahead - read
           car = Car(self, radar_phase=RADAR, beacon_phase=tick, read=read)
           cycles = self.measure(car)
-          self.assert_timed(read, within=120 if ahead > 400 else 250)
+          if (read, ahead) == (-500, 5000):
+            # a first placement that ends 8 us before the read leaves only the burst to search: the burst's hold
+            # covers a read this close ahead of the beacon, and the bounds still hold it
+            self.assertEqual((DONE, MEASURED, READ_BURST), (tel.cal_state, tel.cal_source, tel.read))
+            self.assertTrue(0 <= (sdiff(read % PERIOD, tel.cal_lo) + 40) % PERIOD <= tel.cal_width + 80)
+          else:
+            self.assert_timed(read, within=120 if ahead > 400 else 250)
           self.assertLess(cycles, 400)
 
   def test_a_read_inside_the_radars_own_frame_cannot_be_told_from_none(self):
@@ -321,7 +345,7 @@ class TestRaceCal(unittest.TestCase):
     car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 12000, read=-8930, echo_lag=6, op_per=PERIOD + 300)
     self.measure(car)
     self.assert_timed(-8930)
-    self.assertIn(tel.cal_lag, (7, 8))
+    self.assertIn(tel.cal_lag, (11, 12, 13))
 
   def test_no_echo_gives_up(self):
     # a PCM whose CRZ_EVENTS does not follow CRZ_INFO with the cruise off: nothing to measure by
