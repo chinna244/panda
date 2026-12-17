@@ -84,7 +84,7 @@ typedef struct __attribute__((packed)) {
   uint16_t hold_cut;       // holds started later than planned to stay within the longest hold
   uint16_t hold_lead;      // us ahead of the sender's earliest start the last hold was planned to start
   uint16_t hold_span_max;  // the longest hold planned, us
-  uint16_t drive_pad;
+  uint16_t hold_far;       // hold_misses where the sender's frame started further ahead of the beacon than a hold is for (hold_gap_us)
 } race_telemetry_t;
 #define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
 #define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores

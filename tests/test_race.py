@@ -10,6 +10,7 @@ CRZ_INFO every 20 ms, the PCM sends 0xFD and the burst behind it every 20 ms and
 so the burst beats the panda's hold frames, and those beat the radar.
 """
 import ctypes
+import random
 import unittest
 
 from opendbc.car.mazda.mazdacan import crz_info_checksum
@@ -77,7 +78,7 @@ class Telemetry(ctypes.LittleEndianStructure):
               ("cal_runs", ctypes.c_uint8), ("cal_pad", ctypes.c_uint16), ("echo_frames", ctypes.c_uint32),
               ("echo_stale", ctypes.c_uint32)] + \
              [(n, ctypes.c_uint16) for n in ("hold_slips", "sender_early", "sender_jitter", "gap_max", "hold_cut",
-                                                     "hold_lead", "hold_span_max", "drive_pad")]
+                                                     "hold_lead", "hold_span_max", "hold_far")]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")
@@ -468,8 +469,22 @@ class TestRace(unittest.TestCase):
     self.assertGreater(tel.hold_cut, 200)
     self.assertGreater(tel.hold_hits, 200)
     self.assertEqual((0, []), (tel.hold_misses, bus.stale))
-    self.assertLessEqual(max(bus.hold_frames) * (HOLD_US + 6), 4000 + HOLD_US)
-    self.assertEqual(4000, tel.hold_span_max)
+    longest = 4000 + max(tel.sender_early, tel.sender_jitter)  # and that much longer for the lead the bus taught
+    self.assertLessEqual(max(bus.hold_frames) * (HOLD_US + 6), longest + HOLD_US)
+    self.assertTrue(4000 <= tel.hold_span_max <= longest < 4100)
+
+  def test_a_hold_reaches_as_far_with_the_lead_the_bus_taught(self):
+    # Owner's car, drive 000001fb: the radar's frame starts up to 0.8 ms late from one cycle to the next, the lead
+    # grew to 0.9 ms, and the 4 ms a hold may last then started it behind a frame due 3.3 ms ahead of 0xFD. The
+    # longest hold grows by the lead, so the frame is held as far ahead of the beacon as with none.
+    rng = random.Random(3)
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 3100, radar_late=lambda n: rng.randint(0, 800))
+    self.run_bus(bus, 1500, op_accel_raw=4000)
+    self.assertGreater(tel.sender_jitter, 700)
+    self.assertGreater(tel.holds, 1300)
+    self.assertLess(tel.hold_misses, 15)   # was 1 in 3 of these
+    self.assertTrue(4700 < tel.hold_span_max <= 5000)
+    self.assertEqual([], [n for n in bus.stale if n >= bus.held[0]])
 
   def test_a_drive_counts_the_echoes_that_were_not_ours(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)

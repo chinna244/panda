@@ -68,8 +68,9 @@ void update_can_health_pkt(uint8_t can_number, uint32_t ir_reg) {
   can_health[can_number].irq1_call_rate = interrupts[can_irq_number[can_number][1]].call_rate;
 
   if (ir_reg != 0U) {
-    // Clear error interrupts
-    FDCANx->IR |= (FDCAN_IR_PED | FDCAN_IR_PEA | FDCAN_IR_EP | FDCAN_IR_BO | FDCAN_IR_RF0L);
+    // Clear error interrupts. IR is write-1-to-clear: a plain write, since |= writes back every flag that is set
+    // and so clears the ones nobody has handled yet (the race's transmission complete, race_hw.h)
+    FDCANx->IR = (FDCAN_IR_PED | FDCAN_IR_PEA | FDCAN_IR_EP | FDCAN_IR_BO | FDCAN_IR_RF0L);
     can_health[can_number].total_error_cnt += 1U;
     // Check for RX FIFO overflow
     if ((ir_reg & (FDCAN_IR_RF0L)) != 0U) {
@@ -94,7 +95,7 @@ void process_can(uint8_t can_number) {
     FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
     uint8_t bus_number = BUS_NUM_FROM_CAN_NUM(can_number);
 
-    FDCANx->IR |= FDCAN_IR_TFE; // Clear Tx FIFO Empty flag
+    FDCANx->IR = FDCAN_IR_TFE; // Clear Tx FIFO Empty flag (write-1-to-clear: only this one)
 
     if ((FDCANx->TXFQS & FDCAN_TXFQS_TFQF) == 0U) {
       CANPacket_t to_send;
@@ -159,8 +160,8 @@ static void can_rx(uint8_t can_number) {
 
   uint32_t ir_reg = FDCANx->IR;
 
-  // Clear all new messages from Rx FIFO 0
-  FDCANx->IR |= FDCAN_IR_RF0N;
+  // Clear all new messages from Rx FIFO 0 (write-1-to-clear: only this flag)
+  FDCANx->IR = FDCAN_IR_RF0N;
   while ((FDCANx->RXF0S & FDCAN_RXF0S_F0FL) != 0U) {
     can_health[can_number].total_rx_cnt += 1U;
     // get the index of the next RX FIFO element (0 to FDCAN_RX_FIFO_0_EL_CNT - 1)
@@ -246,13 +247,13 @@ static void can_rx(uint8_t can_number) {
   }
 }
 
-static void FDCAN1_IT0_IRQ_Handler(void) { can_rx(0); }
+static void FDCAN1_IT0_IRQ_Handler(void) { race_tx_complete(0); can_rx(0); }
 static void FDCAN1_IT1_IRQ_Handler(void) { race_tx_complete(0); process_can(0); }
 
-static void FDCAN2_IT0_IRQ_Handler(void) { can_rx(1); }
+static void FDCAN2_IT0_IRQ_Handler(void) { race_tx_complete(1); can_rx(1); }
 static void FDCAN2_IT1_IRQ_Handler(void) { race_tx_complete(1); process_can(1); }
 
-static void FDCAN3_IT0_IRQ_Handler(void) { can_rx(2);  }
+static void FDCAN3_IT0_IRQ_Handler(void) { race_tx_complete(2); can_rx(2); }
 static void FDCAN3_IT1_IRQ_Handler(void) { race_tx_complete(2); process_can(2); }
 
 bool can_init(uint8_t can_number) {

@@ -47,7 +47,12 @@ static bool race_cal_active = false;
 static uint32_t race_cal_hold_us = 0U;
 #define RACE_READ_OVER_US 300U  // a hold timed to a read ends this long after it: the beacon's tick is seen through its latency
 
-#define RACE_HOLD_MAX_US 4000  // the longest the bus is held
+// The longest the bus is held, and how much longer for the lead the bus has taught (race_track_spread):
+// a hold that leads by more must not reach less far for it. Owner's car, drive 000001fb: with a
+// lead of 0.9 ms half the holds were cut to 4 ms, and where the sender's frame was due over 3.3 ms
+// ahead of the beacon the hold started behind it (477 of 6,913).
+#define RACE_HOLD_MAX_US 4000
+#define RACE_HOLD_MAX_MORE_US 1000U
 // Hold frames stop being queued this long after the beacon's earliest start, seen or not: it starts
 // late by its sender's interrupt latency and by a hold frame already on the bus.
 #define RACE_HOLD_OVER_US 700U
@@ -144,9 +149,10 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
                      (int32_t)race_sender.late;
     int32_t after = (int32_t)slot->hold_after_us + (int32_t)half;
     due = (x > -after) && (x <= before);
-    if (due && (race_diff(beacon + over, start) > RACE_HOLD_MAX_US)) {
+    int32_t longest = RACE_HOLD_MAX_US + (int32_t)MIN(race_track_spread(&race_sender), RACE_HOLD_MAX_MORE_US);
+    if (due && (race_diff(beacon + over, start) > longest)) {
       // too long: a hold that starts late covers the read all the same, one that is left out covers nothing
-      start = (beacon + over) - (uint32_t)RACE_HOLD_MAX_US;
+      start = (beacon + over) - (uint32_t)longest;
       race_telemetry.hold_cut = race_count16(race_telemetry.hold_cut);
     }
   }
@@ -228,6 +234,10 @@ static bool race_hold_stop(const RaceSlot *slot, uint32_t now, uint32_t start, u
       race_telemetry.hold_misses += 1U;  // the sender's frame got in ahead of the beacon
       if (since > RACE_HOLD_LATE_US) {
         race_telemetry.hold_slips = race_count16(race_telemetry.hold_slips);
+      }
+      int32_t reach = (int32_t)dur + (int32_t)slot->hold_gap_us;
+      if (race_diff(race_hold_beacon, start) > reach) {
+        race_telemetry.hold_far = race_count16(race_telemetry.hold_far);
       }
     } else {
       race_telemetry.hold_hits += 1U;
