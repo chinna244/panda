@@ -28,7 +28,8 @@ void race_tx_done(uint8_t buf, uint32_t now);
 void race_probe_set(uint32_t delay_us, uint8_t hold_mode);
 void race_probe_skip(uint32_t fires);
 void race_reset(void);
-uint32_t race_comms(uint8_t request, uint16_t param1, uint8_t *resp);
+void race_cal_seed(uint32_t phase_us, uint8_t kind, uint32_t half_us);
+uint32_t race_comms(uint8_t request, uint16_t param1, uint16_t param2, uint8_t *resp);
 
 // What the race is doing, for the race telemetry request (0xa9) and the calibration tool.
 typedef struct __attribute__((packed)) {
@@ -54,8 +55,34 @@ typedef struct __attribute__((packed)) {
   uint8_t hold_due;        // the next sender frame gets a hold
   uint8_t hold_paused;     // holds are off after a bus error
   uint8_t probe;           // calibration overrides active (taken from the padding: older readers stay right)
-  uint8_t pad;
+  uint8_t read;            // where the hold takes the receiver's read to be (RACE_READ_*, race_bus_hold.h); was padding
+  // appended: older readers take the first 80 bytes
+  uint32_t read_moves;     // times a lost race moved it (race_read.h)
+  uint32_t read_phase;     // RACE_READ_TIMED: the read, us after the beacon's start
+  uint8_t cal_state;       // the measurement of the read (RACE_CAL_*, race_cal.h); 0 on a slot with no echo
+  uint8_t cal_source;      // where the read in use came from (RACE_CAL_SRC_*)
+  uint8_t cal_why;         // why the measurement last started over or gave up (RACE_CAL_WHY_*)
+  uint8_t cal_tries;       // measurements started
+  uint32_t cal_lo;         // what the measurement bounded the read to: from this long after the beacon's start,
+  uint32_t cal_width;      // over this many us
+  uint16_t cal_steps;      // placements of our frame it took
+  uint8_t cal_lag;         // the most sender frames from a placement to the echo that answered it
+  uint8_t cal_seen;        // a placement of ours lost the read: the receiver does read on its own clock
 } race_telemetry_t;
+#define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
+#define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores
+#define RACE_CAL_SWEEP 2U    // measuring
+#define RACE_CAL_DONE 3U     // the read in use is measured
+#define RACE_CAL_FAILED 4U   // given up for this mode: the hold is the burst's, and race_read.h the backstop
+#define RACE_CAL_SRC_NONE 0U
+#define RACE_CAL_SRC_MEASURED 1U
+#define RACE_CAL_SRC_SEED 2U   // handed over by openpilot (request 0xad)
+#define RACE_CAL_SRC_ECHO 3U   // moved by a lost race (race_read.h)
+#define RACE_CAL_WHY_NONE 0U
+#define RACE_CAL_WHY_NO_ECHO 1U       // the echo does not follow our frames
+#define RACE_CAL_WHY_INCONSISTENT 2U  // two placements disagreed
+#define RACE_CAL_WHY_UNRESOLVED 3U    // the read could not be bounded closely enough
+#define RACE_CAL_WHY_INTERRUPTED 4U   // the receiver stopped ignoring the frames, or openpilot stopped asking
 extern race_telemetry_t race_telemetry;
 
 // The slot of the last frame seen, for the timers (set in race.h's race_rx).

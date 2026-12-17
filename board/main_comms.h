@@ -90,12 +90,13 @@ int comms_control_handler(ControlPacket_t *req, uint8_t *resp) {
       resp[3] = ((time & 0xFF000000U) >> 24U);
       resp_len = 4U;
       break;
-    // **** 0xa9-0xac: race telemetry and probe (race.h, race_comms)
+    // **** 0xa9-0xad: race telemetry, probe and measured read (race.h, race_comms)
     case 0xa9:
     case 0xaa:
     case 0xab:
     case 0xac:
-      resp_len = race_comms(req->request, req->param1, resp);
+    case 0xad:
+      resp_len = race_comms(req->request, req->param1, req->param2, resp);
       break;
     // **** 0xb0: set IR power
     case 0xb0:

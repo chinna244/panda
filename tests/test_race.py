@@ -21,7 +21,7 @@ lib = libpanda_py.libpanda
 CANPacket = libpanda_py.CANPacket
 
 RADAR_RACE, RACE_PROBE = (f.value for f in (MazdaSafetyFlags.RADAR_RACE, MazdaSafetyFlags.RACE_PROBE))  # the race always holds
-CRZ_INFO, CRZ_CTRL, ENGINE = 0x21B, 0x21C, 0xFD
+CRZ_INFO, CRZ_CTRL, CRZ_EVENTS, ENGINE = 0x21B, 0x21C, 0x21F, 0xFD
 HOLD_ID = 0x21A << 18
 PERIOD = 20000
 RADAR_US = 236   # CRZ_INFO on the bus
@@ -31,7 +31,9 @@ BEACON_US = 230
 HOLD_US = 292
 RADAR = 1_000_000  # the radar's first frame
 BURST_US = 1900  # 0xFD and the PCM frames queued behind it
-READ_US = 1000   # the PCM reads this long after 0xFD is due
+READ_US = 1000   # the PCM reads this long after 0xFD is due (q = 19),
+READ_Q4_US = -3930  # or 4, 9 or 14 ms before it, set when the PCM powers up (q = 4 here)
+ECHO_LAG = 3     # cycles from a read to the CRZ_EVENTS that reports it
 
 for name, argtypes, restype in (
   ("can_send", [ctypes.POINTER(CANPacket), ctypes.c_uint8, ctypes.c_bool], None),
@@ -59,7 +61,11 @@ class Telemetry(ctypes.LittleEndianStructure):
                                                "sender_end", "ours_end", "beacon_start", "sender_next", "beacon_next",
                                                "sender_per_q8", "beacon_per_q8", "gap_us", "hold_frames", "hold_done",
                                                "bus_errors", "hold_t0", "hold_last")] + \
-             [(n, ctypes.c_uint8) for n in ("hold_due", "hold_paused", "probe", "pad")]
+             [(n, ctypes.c_uint8) for n in ("hold_due", "hold_paused", "probe", "read")] + \
+             [("read_moves", ctypes.c_uint32), ("read_phase", ctypes.c_uint32)] + \
+             [(n, ctypes.c_uint8) for n in ("cal_state", "cal_source", "cal_why", "cal_tries")] + \
+             [("cal_lo", ctypes.c_uint32), ("cal_width", ctypes.c_uint32), ("cal_steps", ctypes.c_uint16),
+              ("cal_lag", ctypes.c_uint8), ("cal_seen", ctypes.c_uint8)]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")
@@ -88,16 +94,25 @@ def crz_info(ctr, accel_raw=4095, active=True):
 class Bus:
   """Just enough bus. Each cycle the radar's frame is due at its time and 0xFD at its own; the
   PCM's burst follows 0xFD; a hold frame goes whenever one is pending and 0xFD is not; the radar
-  goes when nothing else is pending; ours follows the radar unless the burst is pending. stale
-  counts the PCM's reads that found the radar's frame newer than ours."""
+  goes when nothing else is pending; ours follows the radar unless the burst is pending. train_us
+  of other senders' frames, all with IDs below CRZ_INFO, are due as the radar's frame is: they beat
+  the hold frames and ours, and the radar's frame only gets in first unheld. stale counts the PCM's
+  reads that found the radar's frame newer than ours."""
 
-  def __init__(self, test, radar_phase, beacon_phase, radar_per=PERIOD, beacon_per=PERIOD, beacon_late=lambda n: 0):
+  def __init__(self, test, radar_phase, beacon_phase, radar_per=PERIOD, beacon_per=PERIOD, beacon_late=lambda n: 0, train_us=0,
+               read_us=READ_US):
+    self.train_us = train_us
+    self.read_us = read_us  # the PCM's read, after 0xFD's tick
+    self.ours_raw = None    # the accel in our last frame,
+    self.taken = 4095       # the one the PCM has,
+    self.echoes = []        # and the ones its CRZ_EVENTS has still to report
     self.beacon_late = beacon_late  # 0xFD starts this long after its timer tick; the read does not move
     self.test = test
     self.radar_phase, self.beacon_phase = radar_phase, beacon_phase
     self.radar_per, self.beacon_per = radar_per, beacon_per
     self.ctr = 0
     self.seen = 0
+    self.last_raw = None
     self.stale = []        # cycles
     self.held = []         # cycles a hold ran in
     self.hold_frames = []  # per hold
@@ -114,6 +129,7 @@ class Bus:
       if f.buf == 0:
         self.test.assertEqual((CRZ_INFO, 0), (f.addr, f.extended))
         self.test.assertEqual((self.ctr + 1) & 0xF, f.data[6] & 0xF)
+        self.last_raw, self.ours_raw = self.ours_raw, ((f.data[2] & 0x3) << 11) | (f.data[3] << 3) | (f.data[4] >> 5)
         n += 1
       else:
         self.test.assertEqual((HOLD_ID, 1, 8), (f.addr, f.extended, f.len))
@@ -134,9 +150,10 @@ class Bus:
     t = min(radar, beacon)
     hold_at = None
     if timer_armed[1]:
-      hold_at = radar + (((timer_at[1] - radar + 0x80000000) & 0xFFFFFFFF) - 0x80000000)
+      hold_at = radar + sdiff(timer_at[1], radar)
       t = min(t, hold_at)
     beacon_end = radar_end = ours_end = None
+    train = radar + 1 if self.train_us else None  # due just behind the radar's frame
     frames = 0
     for _ in range(64):
       if hold_at is not None and t >= hold_at:
@@ -151,6 +168,9 @@ class Bus:
         self.rx(ENGINE, bytes(8), beacon_end)
         self.stray += bin(hw_pending.value & 0b110).count("1")
         t += BURST_US
+      elif train is not None and t >= train and (radar_end is not None or hold_at is None and t > radar):
+        t += self.train_us
+        train = None
       elif pending_hold:
         buf = 1 if pending_hold & 0b10 else 2
         t += HOLD_US + 6
@@ -172,17 +192,36 @@ class Bus:
       elif radar_end is not None and beacon_end is not None and (ours_end is not None or not self.sent):
         break
       else:
-        t = min(x for x in (radar if radar_end is None else None, beacon if beacon_end is None else None, hold_at,
+        t = min(x for x in (radar if radar_end is None else None, beacon if beacon_end is None else None, hold_at, train,
                             radar_end + OURS_LATENCY_US if radar_end is not None and ours_end is None and self.sent else None)
                 if x is not None and x > t)
     else:
       self.test.fail(f"cycle {n} never ended")
     if frames:
       self.hold_frames.append(frames)
-    read = tick + READ_US
+    read = tick + self.read_us
+    read += PERIOD * round((radar - read) / PERIOD)  # the read nearest this cycle's frames
     if self.sent and radar_end <= read < ours_end:
-      self.stale.append(n)
+      self.stale.append(n)  # the radar's frame, a repeat: the PCM keeps what it has
+    elif self.sent:
+      self.taken = self.ours_raw if ours_end <= read else (self.last_raw if self.last_raw is not None else self.taken)
+    # CRZ_EVENTS byte 3: the accel the PCM has, 1/31.75 m/s2 from -4
+    self.echoes.append(self.taken)
+    if len(self.echoes) > ECHO_LAG:
+      dat = bytearray(8)
+      dat[3] = max(0, min(255, round(self.echoes.pop(0) / 1024 * 31.75)))
+      self.rx(CRZ_EVENTS, bytes(dat), max(t, read) + 50)
     return self.sent
+
+
+def ramp(n):
+  """openpilot's accel moving by 0.4 m/s2 a second between -0.5 and +0.5: a frame not taken shows in the echo."""
+  return 4095 + abs((n * 8) % 2048 - 1024) - 512
+
+
+def sdiff(a, b):
+  """a - b on the panda's 32-bit microsecond clock."""
+  return ((a - b + 0x80000000) & 0xFFFFFFFF) - 0x80000000
 
 
 def configure(param, allowed=True, moving=True):
@@ -235,8 +274,56 @@ class TestRace(unittest.TestCase):
     self.assertGreater(tel.holds, 200)
     self.assertEqual([], [n for n in bus.stale if n >= bus.held[0]])
 
+  def test_holds_a_radar_frame_a_train_ties_to_the_burst(self):
+    # The radar's frame ends 1.7 ms before 0xFD, and other senders' frames with lower IDs fill the
+    # bus from there to the burst (owner's route 000001f4, t 494-497: 0x78,
+    # 0x79, 0x86, 0x211, 0x215, 0x217, 0x75, 0x76). Ours loses to every one of them and to the
+    # burst, so unheld the PCM reads the radar's frame cycle after cycle.
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 1700, train_us=1700)
+    self.run_bus(bus, 700)
+    first = bus.held[0]
+    self.assertLess(first, 100)
+    self.assertEqual(list(range(first, 700)), bus.held)
+    self.assertEqual([], [n for n in bus.stale if n >= first])
+    self.assertEqual(tel.holds, tel.hold_hits)
+    self.assertEqual(0, bus.stray)
+
+  def test_finds_a_read_outside_the_burst_and_holds_for_it(self):
+    # A PCM that reads 4 ms before 0xFD (q = 4), where no burst keeps the radar's frame back. The radar's frame
+    # ends 100 us before that read, so ours comes after it: nothing is taken, and the hold timed to 0xFD
+    # never runs. The stale echo places the read, and the hold moves to it.
+    read = RADAR + RADAR_US + 100
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=read - READ_Q4_US, read_us=READ_Q4_US)
+    for n in range(700):
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertEqual((1, 1), (tel.read, tel.read_moves))
+    first = bus.held[0]
+    self.assertLess(first, 200)  # the tracker locks (~100 cycles), the echo goes stale, the read is found
+    self.assertEqual(list(range(first, 700)), bus.held)
+    self.assertEqual([], [n for n in bus.stale if n >= first])
+    self.assertEqual(tel.holds, tel.hold_hits)
+    self.assertLessEqual(max(bus.hold_frames), 10)  # from just ahead of the radar's frame to just past the read
+
+  def test_a_read_outside_the_burst_needs_no_hold_with_the_radar_clear_of_it(self):
+    read = RADAR + 12000
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=read - READ_Q4_US, read_us=READ_Q4_US)
+    for n in range(400):
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertEqual((0, 0, 0), (tel.read, tel.read_moves, tel.holds))
+    self.assertEqual([], bus.stale)
+
+  def test_a_stale_echo_the_burst_read_explains_does_not_move_the_read(self):
+    # q = 19 with the hold switched off by a bus error each cycle: the radar's frame gets in ahead of the burst
+    # and the echo goes stale, but the read that explains it is the one the hold is already timed to.
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
+    for n in range(400):
+      hw_errors.value += 1
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertGreater(len(bus.stale), 300)
+    self.assertEqual((0, 0), (tel.read, tel.read_moves))
+
   def test_no_hold_with_the_radar_clear_of_the_beacon(self):
-    for name, beacon in (("ours is long done before 0xFD", RADAR + RADAR_US + 3000),
+    for name, beacon in (("ours is long done before 0xFD", RADAR + RADAR_US + 3500),
                          ("the burst keeps the radar's frame anyway", RADAR - 1000),
                          ("half a period apart", RADAR + 10000)):
       with self.subTest(name):

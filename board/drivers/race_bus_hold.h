@@ -18,6 +18,34 @@ static uint32_t race_hold_until = 0U;   // or until then
 static uint32_t race_hold_beacon = 0U;  // the beacon start it waits for
 static uint32_t race_hold_t0 = 0U;      // when its first frame was queued
 static uint32_t race_sender_dur = 0U;   // the sender's last frame, us on the bus
+// Where the receiver reads (race_cal.h measures it, race_read.h finds it from a lost race, openpilot
+// hands back what was measured on an earlier drive). In the beacon's burst, or not known: the hold
+// ends when the beacon is seen. Timed: race_read_phase after the beacon's start, on a free bus, and
+// the hold runs by the clock to just past it. None: the receiver checks each frame as it arrives
+// and needs no hold; it gets the burst's, which only moves the sender's frame.
+#define RACE_READ_BURST 0U
+#define RACE_READ_TIMED 1U
+#define RACE_READ_NONE 2U
+static uint8_t race_read_kind = RACE_READ_BURST;
+static uint32_t race_read_phase = 0U;
+static uint32_t race_read_half = 0U;  // and how far either side of that it may be: the hold is that much longer
+
+// The read in use, and who placed it (RACE_CAL_SRC_*): what the hold runs on is what the telemetry says.
+static void race_read_set(uint8_t kind, uint32_t phase_us, uint32_t half_us, uint8_t source) {
+  bool timed = kind == RACE_READ_TIMED;
+  race_read_kind = kind;
+  race_read_phase = timed ? phase_us : 0U;
+  race_read_half = timed ? half_us : 0U;
+  race_telemetry.read = kind;
+  race_telemetry.read_phase = race_read_phase;
+  race_telemetry.cal_source = source;
+}
+static bool race_hold_to_beacon = true;  // the running hold ends at the beacon's frame
+// The measurement (race_cal.h) has the race: no hold, since it times our frame against the sender's,
+// but the one it asks for to check its answer, which keeps the sender's next frame back this long.
+static bool race_cal_active = false;
+static uint32_t race_cal_hold_us = 0U;
+#define RACE_READ_OVER_US 300U  // a hold timed to a read ends this long after it: the beacon's tick is seen through its latency
 
 #define RACE_HOLD_MAX_US 4000  // the longest the bus is held
 // Hold frames stop being queued this long after the beacon's earliest start, seen or not: it starts
@@ -77,7 +105,8 @@ static void race_hold_frame(const RaceSlot *slot, CANPacket_t *h) {
 // Decides, at the sender's frame, whether its next frame needs a hold, and arms it. It does when
 // its frame and ours would not both be done before the beacon starts (hold_gap_us after its
 // frame), and still when it is due up to hold_after_us past the beacon's earliest start, since the
-// beacon may start that late. The hold runs from its earliest start minus the lead.
+// beacon may start that late. The hold runs from its earliest start minus the lead. With the
+// receiver's read on a free bus (RACE_READ_TIMED), the read takes the beacon's place.
 static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   bool due = false;
   uint32_t slack = race_track_slack(&race_sender);
@@ -86,19 +115,33 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   uint32_t beacon = 0U;
   race_hold_armed = false;
   race_hold_errors(slot);
-  if (race_track_locked(&race_sender) && race_track_locked(&race_beacon)) {
-    beacon = race_nearest(slot, race_track_next(&race_beacon), next);
-    int32_t x = race_diff(beacon, next);  // the beacon's start after the sender's earliest start
-    int32_t before = (int32_t)race_sender_dur + (int32_t)slot->hold_gap_us + (int32_t)slack;
-    due = (x > -(int32_t)slot->hold_after_us) && (x <= before) &&
-          (race_diff(beacon + RACE_HOLD_OVER_US, start) <= RACE_HOLD_MAX_US);
+  bool to_beacon = (race_read_kind != RACE_READ_TIMED);
+  uint32_t half = to_beacon ? 0U : race_read_half;
+  uint32_t over = to_beacon ? RACE_HOLD_OVER_US : (RACE_READ_OVER_US + half);
+  bool locked = race_track_locked(&race_sender) && race_track_locked(&race_beacon);
+  if (locked) {
+    // what the sender's frame must not get in ahead of: the beacon, or the read itself
+    uint32_t target = race_track_next(&race_beacon) + (to_beacon ? 0U : race_read_phase);
+    beacon = race_nearest(slot, target, next);
+    int32_t x = race_diff(beacon, next);  // its start after the sender's earliest start
+    int32_t before = (int32_t)race_sender_dur + (int32_t)slot->hold_gap_us + (int32_t)slack + (int32_t)half;
+    int32_t after = (int32_t)slot->hold_after_us + (int32_t)half;
+    due = (x > -after) && (x <= before) &&
+          (race_diff(beacon + over, start) <= RACE_HOLD_MAX_US);
+  }
+  if (race_cal_active) {
+    due = locked && (race_cal_hold_us != 0U);
+    to_beacon = false;
+    over = 0U;
+    beacon = next + race_cal_hold_us;
   }
   if ((race_probe.active && (race_probe.hold_mode == 1U)) || (race_hold_pause > 0U)) {
     due = false;
   }
   if (due && (race_diff(start, now) > 1000)) {
     race_hold_beacon = beacon;
-    race_hold_until = beacon + RACE_HOLD_OVER_US;
+    race_hold_until = beacon + over;
+    race_hold_to_beacon = to_beacon;
     race_hw_timer_arm(RACE_TIMER_HOLD, start);
     race_hold_armed = true;
   }
