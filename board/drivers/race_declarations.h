@@ -9,7 +9,9 @@
 // buffers that go out ahead of the transmit FIFO by priority, and microsecond timer compares.
 #define RACE_BUF_FRAME 0U   // our frame for the slot
 #define RACE_BUF_HOLD 1U    // first of RACE_HOLD_FRAMES hold frames
-#define RACE_HOLD_FRAMES 2U
+// Four, so a hold frame is still pending when the interrupt that queues one again runs late by up to three
+// frames' time (0.7 ms): with two, the sender's frame got the bus mid-hold (owner's car, drive 000001f9).
+#define RACE_HOLD_FRAMES 4U
 #define RACE_BUFS (RACE_BUF_HOLD + RACE_HOLD_FRAMES)
 #define RACE_BUF_SHADOW RACE_BUFS  // the shadow slot's copy (race_shadow.h)
 #define RACE_TIMER_FIRE 0U  // a delayed fire
@@ -72,6 +74,17 @@ typedef struct __attribute__((packed)) {
   uint8_t cal_renew;       // echo frames from one renewal of the echoed value to the next, as measured
   uint8_t cal_runs;        // measurements ended under this mode, with an answer or without: one a stop
   uint16_t cal_pad;
+  // appended: what a drive did, for whoever asks whether a sender's frame got through (readers of 108 bytes stay right)
+  uint32_t echo_frames;    // the receiver's echoes judged while racing,
+  uint32_t echo_stale;     // and those that showed none of our last frames
+  uint16_t hold_slips;     // hold_misses where the sender's frame got the bus between two hold frames (the rest: it was there first)
+  uint16_t sender_early;   // us the sender's frame has started ahead of its predicted earliest start,
+  uint16_t sender_jitter;  // and after it, unheld: the larger is added to the hold's lead
+  uint16_t gap_max;        // the longest our frame has ended after the sender's while racing, us
+  uint16_t hold_cut;       // holds started later than planned to stay within the longest hold
+  uint16_t hold_lead;      // us ahead of the sender's earliest start the last hold was planned to start
+  uint16_t hold_span_max;  // the longest hold planned, us
+  uint16_t drive_pad;
 } race_telemetry_t;
 #define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
 #define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores

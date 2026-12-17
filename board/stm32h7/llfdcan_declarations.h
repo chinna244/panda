@@ -21,7 +21,7 @@
 // FDCAN_RX_FIFO_0_EL_CNT + FDCAN_TX_BUF_EL_CNT + FDCAN_TX_FIFO_EL_CNT can't exceed 47 elements (47 * 72 bytes = 3,384 bytes) per FDCAN module
 
 // RX FIFO 0
-#define FDCAN_RX_FIFO_0_EL_CNT 42UL
+#define FDCAN_RX_FIFO_0_EL_CNT 40UL
 #define FDCAN_RX_FIFO_0_HEAD_SIZE 8UL // bytes
 #define FDCAN_RX_FIFO_0_DATA_SIZE 64UL // bytes
 #define FDCAN_RX_FIFO_0_EL_SIZE (FDCAN_RX_FIFO_0_HEAD_SIZE + FDCAN_RX_FIFO_0_DATA_SIZE)
@@ -30,7 +30,7 @@
 
 // TX buffers: FDCAN_TX_BUF_EL_CNT dedicated buffers (the race's and the shadow slot's, race.h), then the TX FIFO. The
 // controller sends whichever pending one, dedicated or the FIFO's oldest, has the lowest ID.
-#define FDCAN_TX_BUF_EL_CNT 4UL
+#define FDCAN_TX_BUF_EL_CNT 6UL
 #define FDCAN_TX_FIFO_EL_CNT 1UL
 #define FDCAN_TX_FIFO_HEAD_SIZE 8UL // bytes
 #define FDCAN_TX_FIFO_DATA_SIZE 64UL // bytes

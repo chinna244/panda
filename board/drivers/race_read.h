@@ -103,6 +103,7 @@ static void race_read_done(const RaceSlot *slot, uint32_t sender_end, uint32_t o
 static void race_read_echo(const RaceSlot *slot, const CANPacket_t *echo) {
   // not under the calibration overrides or the measurement: they move our frame about on purpose
   if ((race_cycle_count >= RACE_READ_RING) && !race_probe.active && !race_cal_active) {
+    race_telemetry.echo_frames += 1U;
     if (race_read_ours(echo)) {
       race_read_stale = 0U;
       (void)memset(race_read_votes, 0, sizeof(race_read_votes));
@@ -110,6 +111,7 @@ static void race_read_echo(const RaceSlot *slot, const CANPacket_t *echo) {
       uint8_t found = 0U;
       uint32_t explain = 0U;
       race_read_stale += 1U;
+      race_telemetry.echo_stale += 1U;
       for (uint8_t k = 0U; (k < RACE_READS) && (slot->read_us[k] != 0U); k++) {
         uint32_t n = 0U;
         for (uint32_t age = RACE_READ_LAG_MIN; age <= RACE_READ_LAG_MAX; age++) {

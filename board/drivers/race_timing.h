@@ -115,6 +115,9 @@ typedef struct {
   uint32_t learned;  // periods taken
   uint32_t rejects;  // spans in a row that disagreed, all in one direction
   bool reject_up;
+  uint32_t early;   // us an unheld frame has started ahead of the prediction's earliest, and
+  uint32_t late;    // after it: how far off the bus has been seen to put the prediction (race_track_spread)
+  uint32_t spread_age;
 } RaceTrack;
 
 static uint32_t race_track_ahead(const RaceTrack *t, uint32_t frames) {
@@ -218,6 +221,38 @@ static void race_track_learn(RaceTrack *t, uint32_t period_us) {
   }
 }
 
+// How far an unheld frame starts from its predicted earliest start. The prediction is the earliest of
+// the last unheld starts, and through a run of holds those are old: if another sender's frame sat ahead
+// of this one for all of them the prediction is that frame late, and the frame then starts into a hold
+// that has not begun (owner's car, drive 000001f9: starts within 70 us of the hold's). So whoever
+// plans from the prediction allows for what the bus has been seen to do: the latest a frame started
+// after it, which is how late the prediction can be, and the earliest one started ahead of it. Both
+// wear off slowly.
+#define RACE_SPREAD_MAX_US 1000   // further off than this was not the bus's doing
+#define RACE_SPREAD_KEEP 512U     // frames (10 s at 50 Hz) before either loses a quarter
+static void race_track_spread_learn(RaceTrack *t, uint32_t start) {
+  if (t->count >= 4U) {
+    int32_t off = race_diff(start, race_track_at(t, t->n) - race_track_slack(t));
+    if ((off < 0) && (off >= -RACE_SPREAD_MAX_US)) {
+      t->early = MAX(t->early, (uint32_t)(-off));
+    } else if ((off > 0) && (off <= RACE_SPREAD_MAX_US)) {
+      t->late = MAX(t->late, (uint32_t)off);
+    } else {
+      // on time, or not the bus's doing
+    }
+  }
+  t->spread_age += 1U;
+  if (t->spread_age >= RACE_SPREAD_KEEP) {
+    t->spread_age = 0U;
+    t->early -= t->early / 4U;
+    t->late -= t->late / 4U;
+  }
+}
+
+static uint32_t race_track_spread(const RaceTrack *t) {
+  return MAX(t->early, t->late);
+}
+
 // start: the frame's start on the bus; ok: it was not held back by our own hold
 static void race_track_update(RaceTrack *t, uint32_t start, bool ok, uint32_t period_us) {
   uint32_t k = 0U;
@@ -238,6 +273,7 @@ static void race_track_update(RaceTrack *t, uint32_t start, bool ok, uint32_t pe
   }
   t->last = start;
   if (ok) {
+    race_track_spread_learn(t, start);
     t->start[t->head] = start;
     t->index[t->head] = t->n;
     t->head = (t->head + 1U) % RACE_TRACK_N;

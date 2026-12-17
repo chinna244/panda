@@ -21,8 +21,8 @@ from opendbc.car.mazda.mazdacan import race_read_wave
 from opendbc.car.structs import CarParams
 from panda.tests.libpanda import libpanda_py
 from panda.tests import test_race
-from panda.tests.test_race import (BEACON_US, BURST_US, CRZ_EVENTS, CRZ_INFO, ENGINE, HOLD_ID, HOLD_US, OURS_US, PERIOD,
-                                   RADAR, RADAR_US, RADAR_RACE, crz_info, hw_log, hw_log_n, hw_pending, lib, ramp, sdiff, tel,
+from panda.tests.test_race import (BEACON_US, BURST_US, CRZ_EVENTS, CRZ_INFO, ENGINE, HOLD_BUFS, HOLD_ID, HOLD_US, OURS_US, PERIOD,
+                                   RADAR, RADAR_US, RADAR_RACE, crz_info, hold_buf, hw_log, hw_log_n, hw_pending, lib, ramp, sdiff, tel,
                                    timer, timer_armed, timer_at)
 
 QUEUE_US = 200   # from our frame being queued to its start on a free bus
@@ -123,7 +123,7 @@ class Car:
   def start(self):
     """The frame that takes a free bus now, if one is pending."""
     t = self.now
-    hold = hw_pending.value & 0b110
+    hold = hw_pending.value & HOLD_BUFS
     ours = bool(hw_pending.value & 1) and self.ours_at is not None and t >= self.ours_at
     if "fd" in self.pending:
       kind, us = "fd", BEACON_US
@@ -132,7 +132,7 @@ class Car:
     elif "train" in self.pending:
       kind, us = "train", self.train_us
     elif hold:
-      kind, us = ("hold", 1 if hold & 0b10 else 2), HOLD_US
+      kind, us = ("hold", hold_buf(hold)), HOLD_US
     elif "radar" in self.pending:
       kind, us = "radar", RADAR_US
       self.meets += ours

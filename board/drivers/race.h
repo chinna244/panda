@@ -129,6 +129,9 @@ void race_tx_done(uint8_t buf, uint32_t now) {
   if (buf == RACE_BUF_FRAME) {
     race_telemetry.ours_end = now;
     race_telemetry.gap_us = now - race_telemetry.sender_end;
+    if (race_live && !race_cal_active && (race_telemetry.gap_us < 0xFFFFU) && (race_telemetry.gap_us > race_telemetry.gap_max)) {
+      race_telemetry.gap_max = (uint16_t)race_telemetry.gap_us;
+    }
     if (race_cur_slot != NULL) {
       race_read_done(race_cur_slot, race_telemetry.sender_end, now);
       race_cal_done(race_telemetry.sender_end, now);
@@ -170,6 +173,8 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
     // a frame the hold kept back says nothing about the sender's schedule
     race_track_update(&race_sender, now - dur, !delayed, slot->period_us);
     race_telemetry.sender_per_q8 = race_sender.per_q8;
+    race_telemetry.sender_early = (uint16_t)race_sender.early;
+    race_telemetry.sender_jitter = (uint16_t)race_sender.late;
   }
   if (fire && !race_fire_pending) {
     race_cal_guard_arm();
@@ -205,6 +210,7 @@ void race_reset(void) {
   race_hold_queued = 0U;
   race_hold_pause = 0U;
   race_errors_known = false;
+  race_error_age = RACE_ERROR_MEMORY;
   EXIT_CRITICAL();
 }
 
