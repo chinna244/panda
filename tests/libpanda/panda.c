@@ -71,7 +71,7 @@ void race_hw_timer_arm(uint8_t timer, uint32_t at_us) { race_hw_timer_at[timer] 
 
 // the test's bus: a race buffer's frame left the bus at now
 void race_test_tx_done(uint8_t buf, uint32_t now) {
-  race_hw_pending_mask &= ~(1U << buf);
+  race_hw_cancel(0U, buf);
   race_tx_done(buf, now);
 }
 // a frame was received on the bus at now (timer set by the caller)

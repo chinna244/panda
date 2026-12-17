@@ -26,12 +26,18 @@
 //
 // Files: this one holds openpilot's frame and fires the race frame (racing, below); race_timing.h
 // measures frames and tracks schedules; race_bus_hold.h is the arbitration hold; race_shadow.h the
-// shadow slot; race_hw.h the FDCAN side; race_declarations.h what they share.
+// shadow slot; race_cal.h measures the receiver's read before the race is used, and race_read.h
+// finds it from a race being lost; race_probe.h the bench calibration and the USB requests;
+// race_hw.h the FDCAN side;
+// race_declarations.h what they share.
 
 #include "board/drivers/drivers.h"
 #include "board/drivers/race_declarations.h"
 #include "board/drivers/race_timing.h"
+#include "board/drivers/race_probe.h"
 #include "board/drivers/race_bus_hold.h"
+#include "board/drivers/race_read.h"
+#include "board/drivers/race_cal.h"
 #include "board/drivers/race_shadow.h"
 
 race_telemetry_t race_telemetry;
@@ -78,7 +84,11 @@ static void race_fire(const RaceSlot *slot, const CANPacket_t *stock, uint32_t n
       op_age = slot->max_age_us;
     }
   }
-  if (race_op_held && (race_live || !race_op_stale)) {
+  bool skip = race_probe.active && (race_probe.skip > 0U);
+  if (skip) {
+    race_probe.skip -= 1U;
+  }
+  if (race_op_held && (race_live || !race_op_stale) && !skip) {
     CANPacket_t out = *stock;
     mpu_safety_open();
     built = safety_race_build(stock, &race_op, op_age, &out);
@@ -92,7 +102,11 @@ static void race_fire(const RaceSlot *slot, const CANPacket_t *stock, uint32_t n
         can_send(&out, slot->bus, true);
       }
       race_telemetry.fires += 1U;
+      race_read_sent(&out);
     }
+  }
+  if (!built) {
+    race_read_restart();
   }
   race_live = built;
 }
@@ -102,6 +116,11 @@ void race_timer_fire(void) {
   if ((race_cur_slot != NULL) && race_fire_pending) {
     race_fire_pending = false;
     race_fire(race_cur_slot, &race_fire_stock, microsecond_timer_get());
+    race_cal_guard_arm();
+  } else if (race_cur_slot != NULL) {
+    race_cal_guard_fire(race_cur_slot);
+  } else {
+    // no slot
   }
 }
 
@@ -110,6 +129,13 @@ void race_tx_done(uint8_t buf, uint32_t now) {
   if (buf == RACE_BUF_FRAME) {
     race_telemetry.ours_end = now;
     race_telemetry.gap_us = now - race_telemetry.sender_end;
+    if (race_live && !race_cal_active && (race_telemetry.gap_us < 0xFFFFU) && (race_telemetry.gap_us > race_telemetry.gap_max)) {
+      race_telemetry.gap_max = (uint16_t)race_telemetry.gap_us;
+    }
+    if (race_cur_slot != NULL) {
+      race_read_done(race_cur_slot, race_telemetry.sender_end, now);
+      race_cal_done(race_telemetry.sender_end, now);
+    }
   } else if ((buf >= RACE_BUF_HOLD) && (buf < RACE_BUFS)) {
     race_telemetry.hold_done += 1U;
     race_telemetry.hold_last = now;
@@ -122,10 +148,16 @@ void race_tx_done(uint8_t buf, uint32_t now) {
 // The sender's frame: fire (at once, or on the timer), then track its schedule and plan the next
 // hold. Firing comes first so nothing else queues ahead of ours meanwhile.
 static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_number, uint32_t now) {
-  uint32_t delay_us = slot->delay_us;
   uint32_t dur = race_frame_us(rx, bus_number);
   bool delayed = race_hold_stop(slot, now, now - dur, dur);
-  if ((delay_us == 0U) || (slot->period_us == 0U)) {
+  bool fire = true;
+  uint32_t delay_us = race_cal_sender(slot, rx, now, dur, &fire);
+  if (!fire) {
+    // one the receiver ignores, with nothing to measure: left alone
+    race_fire_pending = false;
+    race_live = false;
+    race_read_restart();
+  } else if ((delay_us == 0U) || (slot->period_us == 0U)) {
     race_fire_pending = false;
     race_fire(slot, rx, now);
   } else {
@@ -141,6 +173,11 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
     // a frame the hold kept back says nothing about the sender's schedule
     race_track_update(&race_sender, now - dur, !delayed, slot->period_us);
     race_telemetry.sender_per_q8 = race_sender.per_q8;
+    race_telemetry.sender_early = (uint16_t)race_sender.early;
+    race_telemetry.sender_jitter = (uint16_t)race_sender.late;
+  }
+  if (fire && !race_fire_pending) {
+    race_cal_guard_arm();
   }
   if ((slot->period_us != 0U) && (race_live || race_fire_pending)) {
     race_hold_plan(slot, now);
@@ -150,9 +187,12 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
   }
 }
 
-// set_safety_mode: back to power-up, so nothing learned or held under the old mode carries over.
+// set_safety_mode: back to power-up, so nothing learned or held under the old mode carries over
+// (the calibration tool sets its overrides after the mode).
 void race_reset(void) {
   ENTER_CRITICAL();
+  race_probe.active = false;
+  race_probe.skip = 0U;
   (void)memset(&race_sender, 0, sizeof(race_sender));
   (void)memset(&race_beacon, 0, sizeof(race_beacon));
   (void)memset(&race_telemetry, 0, sizeof(race_telemetry));
@@ -163,10 +203,14 @@ void race_reset(void) {
   race_fire_pending = false;
   race_hold_armed = false;
   race_hold_sent = false;
+  race_hold_to_beacon = true;
+  race_read_reset();
+  race_cal_reset();
   race_sender_dur = 0U;
   race_hold_queued = 0U;
   race_hold_pause = 0U;
   race_errors_known = false;
+  race_error_age = RACE_ERROR_MEMORY;
   EXIT_CRITICAL();
 }
 
@@ -175,17 +219,24 @@ static void race_rx(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_num
   race_cur_slot = slot;
   if (slot != NULL) {
     uint32_t now = microsecond_timer_get();
+    if (!slot->probe) {
+      race_probe.active = false;
+    }
+    race_telemetry.probe = race_probe.active ? 1U : 0U;
     if (race_is(slot, rx, bus_number, slot->addr)) {
       race_rx_sender(slot, rx, bus_number, now);
     } else if ((slot->period_us != 0U) && race_is(slot, rx, bus_number, slot->beacon_addr)) {
       uint32_t start = now - race_frame_us(rx, bus_number);
-      if (race_hold_sent) {
+      if (race_hold_sent && race_hold_to_beacon) {
         race_hold_end(slot, now);  // the burst has the bus from here, and no hold frame follows it
       }
       race_track_update(&race_beacon, start, true, slot->period_us);
       race_telemetry.beacon_start = start;
       race_telemetry.beacon_next = race_track_next(&race_beacon);
       race_telemetry.beacon_per_q8 = race_beacon.per_q8;
+    } else if ((slot->echo_addr != 0U) && race_is(slot, rx, bus_number, slot->echo_addr)) {
+      race_read_echo(slot, rx);
+      race_cal_echo(slot, rx);
     } else {
       // not the slot's
     }
@@ -194,16 +245,6 @@ static void race_rx(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_num
     race_hold_armed = false;
     race_fire_pending = false;
   }
-}
-
-// USB request 0xa9 (main_comms.h): the telemetry from byte offset on; returns the response length.
-uint32_t race_telemetry_read(uint16_t offset, uint8_t *resp) {
-  uint32_t resp_len = 0U;
-  if (offset < sizeof(race_telemetry)) {
-    resp_len = MIN(sizeof(race_telemetry) - offset, USBPACKET_MAX_SIZE);
-    (void)memcpy(resp, &((uint8_t *)&race_telemetry)[offset], resp_len);
-  }
-  return resp_len;
 }
 
 #endif  // BOARD_DRIVERS_RACE_H

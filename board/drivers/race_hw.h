@@ -133,16 +133,25 @@ static void race_timer_irq_handler(void) {
   }
 }
 
-// Transmission complete on the dedicated buffers: tell the race each one that left the bus.
+// Transmission complete on the dedicated buffers: tell the race each one that left the bus. From
+// both of the bus's interrupts, and by the buffers' own bits and not the interrupt flag: a frame
+// that left the bus is reported before the received frame that followed it is handled, and a
+// completion is never lost with its flag. (It was: the CAN driver cleared its own flags with |=,
+// which clears every flag set. A hold frame's completion then went unseen until the next one, the
+// frame was not queued again, and the sender's frame got the bus mid-hold. Owner's car, drives
+// 000001f9 and 000001fb.)
 static void race_tx_complete(uint8_t can_number) {
   FDCAN_GlobalTypeDef *FDCANx = CANIF_FROM_CAN_NUM(can_number);
   if ((FDCANx->IR & FDCAN_IR_TC) != 0U) {
+    FDCANx->IR = FDCAN_IR_TC;  // before the buffers are read: one that completes after raises it again
+  }
+  // a buffer requested again is pending, whatever its old completion bit still says
+  uint32_t done = FDCANx->TXBTO & ~FDCANx->TXBRP & ((1UL << FDCAN_TX_BUF_EL_CNT) - 1UL) & ~race_tx_reported[can_number];
+  if (done != 0U) {
     uint32_t now = microsecond_timer_get();
-    FDCANx->IR = FDCAN_IR_TC;
-    uint32_t done = FDCANx->TXBTO & ((1UL << FDCAN_TX_BUF_EL_CNT) - 1UL);
     for (uint8_t buf = 0U; buf < FDCAN_TX_BUF_EL_CNT; buf++) {
       uint32_t bit = 1UL << buf;
-      if (((done & bit) != 0U) && ((race_tx_reported[can_number] & bit) == 0U)) {
+      if ((done & bit) != 0U) {
         race_tx_reported[can_number] |= bit;
         race_tx_done(buf, now);
       }
