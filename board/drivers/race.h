@@ -53,6 +53,25 @@ static CANPacket_t race_fire_stock;           // the sender's frame a delayed fi
 static bool race_fire_pending = false;
 static bool race_live = false;                // the last fire built a frame
 static bool race_fire_cal = false;            // the measurement placed this cycle's frame: its gap is not the race's
+static bool race_fire_held = false;           // a hold kept this cycle's sender frame back: its gap is not what a hold has to cover
+
+// How long after the sender's frame ours ended with no hold in the cycle: what hold_gap_us has to cover. On a free bus
+// ours follows at once; every frame with a lower ID that is pending goes first. Counted, so a fleet's drives say how
+// long those trains get on each car.
+#define RACE_GAP_1_US 1000U
+#define RACE_GAP_2_US 2000U
+static void race_gap_count(const RaceSlot *slot, uint32_t gap_us) {
+  race_telemetry.gap_free += 1U;
+  if (gap_us > RACE_GAP_1_US) {
+    race_telemetry.gap_1ms = race_count16(race_telemetry.gap_1ms);
+  }
+  if (gap_us > RACE_GAP_2_US) {
+    race_telemetry.gap_2ms = race_count16(race_telemetry.gap_2ms);
+  }
+  if (gap_us > slot->hold_gap_us) {
+    race_telemetry.gap_over = race_count16(race_telemetry.gap_over);
+  }
+}
 
 // ---- racing
 
@@ -115,8 +134,14 @@ static void race_fire(const RaceSlot *slot, const CANPacket_t *stock, uint32_t n
 void race_timer_fire(void) {
   if ((race_cur_slot != NULL) && race_fire_pending) {
     race_fire_pending = false;
-    race_fire(race_cur_slot, &race_fire_stock, microsecond_timer_get());
-    race_cal_guard_arm();
+    if (race_fire_cal && !race_cal_active) {
+      // the measurement that placed it late has ended since: not sent, there is nothing left to learn from it
+    } else {
+      race_fire(race_cur_slot, &race_fire_stock, microsecond_timer_get());
+      if (race_fire_cal) {
+        race_cal_guard_arm();
+      }
+    }
   } else if (race_cur_slot != NULL) {
     race_cal_guard_fire(race_cur_slot);
   } else {
@@ -131,6 +156,10 @@ void race_tx_done(uint8_t buf, uint32_t now) {
     race_telemetry.gap_us = now - race_telemetry.sender_end;
     if (race_live && !race_fire_cal && (race_telemetry.gap_us < 0xFFFFU) && (race_telemetry.gap_us > race_telemetry.gap_max)) {
       race_telemetry.gap_max = (uint16_t)race_telemetry.gap_us;
+    }
+    if (race_live && !race_fire_cal && !race_fire_held && !race_probe.active && (race_cur_slot != NULL) &&
+        (race_cur_slot->period_us != 0U)) {
+      race_gap_count(race_cur_slot, race_telemetry.gap_us);
     }
     if (race_cur_slot != NULL) {
       race_read_done(race_cur_slot, race_telemetry.sender_end, now);
@@ -158,6 +187,7 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
   bool fire = true;
   uint32_t delay_us = race_cal_sender(slot, rx, now, dur, &fire);
   race_fire_cal = race_cal_active;  // as placed: a late one may fire, and be done, after the measurement has ended
+  race_fire_held = delayed;
   if (!fire) {
     // one the receiver ignores, with nothing to measure: left alone
     race_fire_pending = false;
@@ -182,7 +212,7 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
     race_telemetry.sender_early = (uint16_t)race_sender.early;
     race_telemetry.sender_jitter = (uint16_t)race_sender.late;
   }
-  if (fire && !race_fire_pending) {
+  if (fire && !race_fire_pending && race_fire_cal) {
     race_cal_guard_arm();
   }
   if ((slot->period_us != 0U) && (race_live || race_fire_pending)) {
@@ -200,6 +230,7 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
 // (the calibration tool sets its overrides after the mode).
 void race_reset(void) {
   race_fire_cal = false;
+  race_fire_held = false;
   ENTER_CRITICAL();
   race_probe.active = false;
   race_probe.skip = 0U;

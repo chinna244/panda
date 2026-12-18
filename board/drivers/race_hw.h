@@ -116,6 +116,12 @@ void race_hw_timer_arm(uint8_t timer, uint32_t at_us) {
       MICROSECOND_TIMER->SR = ~TIM_SR_CC2IF;
     }
     race_timer_armed[timer] = true;
+    // A compare value the counter is already at or past does not match until the counter has come round, 71 minutes
+    // on: that one is due now. (The race arms none: the frame a timer was to send or take back must not wait on it.)
+    uint32_t ahead = at_us - MICROSECOND_TIMER->CNT;
+    if ((ahead == 0U) || (ahead > 0x7FFFFFFFU)) {
+      MICROSECOND_TIMER->EGR = (timer == RACE_TIMER_FIRE) ? TIM_EGR_CC1G : TIM_EGR_CC2G;
+    }
     EXIT_CRITICAL();
   }
 }

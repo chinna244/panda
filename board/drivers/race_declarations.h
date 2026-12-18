@@ -95,6 +95,13 @@ typedef struct __attribute__((packed)) {
   uint16_t keep_late;      // holds started at the latest with a kept frame still to come
   uint16_t keep_caught;    // kept frames a hold kept back (due inside it, not out before it started)
   uint16_t keep_yields;    // holds left out: the sender's frame came while one waited for a kept frame (ours followed)
+  // appended, so readers of the 148 bytes before stay right: what hold_gap_us has to cover, and what the last measurement said
+  uint32_t gap_free;       // raced cycles with the sender's frame not kept back by a hold: of those, our frame ended
+  uint16_t gap_1ms;        // over 1 ms after the sender's,
+  uint16_t gap_2ms;        // over 2 ms,
+  uint16_t gap_over;       // and over hold_gap_us, further than a hold reaches for
+  uint8_t cal_answer;      // the last measurement's answer, RACE_READ_* + 1 (0: none under this mode yet)
+  uint8_t cal_pending;     // it is not the read in use: an answer on none of the slot's reads moves the hold only once the next agrees (race_cal.h)
 } race_telemetry_t;
 #define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
 #define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores

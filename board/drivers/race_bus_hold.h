@@ -18,6 +18,7 @@ static uint32_t race_hold_until = 0U;   // or until then
 static uint32_t race_hold_beacon = 0U;  // the beacon start it waits for
 static uint32_t race_hold_t0 = 0U;      // when its first frame was queued
 static uint32_t race_sender_dur = 0U;   // the sender's last frame, us on the bus
+static bool race_hold_cut = false;      // the hold planned starts later than it would, to stay within the longest hold
 // Where the receiver reads (race_cal.h measures it, race_read.h finds it from a lost race, openpilot
 // hands back what was measured on an earlier drive). In the beacon's burst, or not known: the hold
 // ends when the beacon is seen. Timed: race_read_phase after the beacon's start, on a free bus, and
@@ -197,7 +198,7 @@ static uint8_t race_keep_plan(const RaceSlot *slot, uint32_t start, uint32_t unt
   for (uint8_t k = 0U; (k < RACE_KEEPS) && race_track_locked(&race_beacon); k++) {
     if ((slot->keep_addrs[k] != 0U) && (race_keep_n[k] >= RACE_KEEP_LEARNED)) {
       uint32_t due = race_nearest(slot, race_track_next(&race_beacon) + race_keep_off[k], start);
-      uint32_t late = race_keep_late[k] + RACE_KEEP_JITTER_US;
+      uint32_t late = race_keep_late[k] + (uint32_t)RACE_KEEP_JITTER_US;
       race_keep_due[k] = due;
       if ((race_diff(due + late, start) > 0) && (race_diff(until, due) > 0)) {
         race_keep_risk |= (uint8_t)(1U << k);
@@ -223,6 +224,7 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   uint32_t start = next - slot->hold_lead_us - race_track_spread(&race_sender);
   uint32_t beacon = 0U;
   race_hold_armed = false;
+  race_hold_cut = false;
   race_hold_errors(slot);
   bool to_beacon = !race_read_timed();
   uint32_t half = to_beacon ? 0U : race_read_half;
@@ -242,7 +244,7 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
     if (due && (race_diff(beacon + over, start) > longest)) {
       // too long: a hold that starts late covers the read all the same, one that is left out covers nothing
       start = (beacon + over) - (uint32_t)longest;
-      race_telemetry.hold_cut = race_count16(race_telemetry.hold_cut);
+      race_hold_cut = true;  // counted when it runs (race_hold_begin): one planned is not one started
     }
   }
   if (race_read_kind == RACE_READ_EVERY) {
@@ -253,6 +255,7 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
     to_beacon = false;
     over = 0U;
     beacon = next + race_cal_hold_us;
+    race_hold_cut = false;  // the measurement's own hold
   }
   if ((race_probe.active && (race_probe.hold_mode == 1U)) || (race_hold_pause > 0U)) {
     due = false;
@@ -361,6 +364,9 @@ static void race_hold_begin(const RaceSlot *slot, uint32_t now) {
       }
     }
     race_telemetry.holds += 1U;
+    if (race_hold_cut) {
+      race_telemetry.hold_cut = race_count16(race_telemetry.hold_cut);
+    }
     race_telemetry.hold_frames += race_hold_queued;
     race_telemetry.hold_t0 = race_hold_t0;
   }
@@ -470,7 +476,7 @@ static bool race_hold_stop(const RaceSlot *slot, uint32_t now, uint32_t start, u
   if (race_hold_sent) {
     race_hold_end(slot, now);  // before ours is queued: a hold frame beats it
     // a kept frame due ahead of the sender's that has not gone out is behind it now
-    uint32_t caught = race_popcount8((uint8_t)(race_keep_risk & ~race_keep_got));
+    uint32_t caught = race_popcount8(race_keep_risk & (uint8_t)~race_keep_got);
     for (uint32_t i = 0U; i < caught; i++) {
       race_telemetry.keep_caught = race_count16(race_telemetry.keep_caught);
     }
