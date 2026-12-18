@@ -90,6 +90,11 @@ typedef struct __attribute__((packed)) {
   uint16_t guard_kept;     // holds the guard wanted left out but ran: the at-risk cycle before went unheld
   uint16_t guard_late;     // feedback frames more than RACE_GUARD_LATE_US after the one before
   uint16_t guard_gap_max;  // the longest gap between two feedback frames, us (a stream stopped for longer is not one)
+  // appended, so readers of the 140 bytes before stay right: frames a hold keeps in their place (slot keep_addrs)
+  uint16_t keep_waits;     // holds started once the kept frames due ahead of the sender's had gone out, not on the timer
+  uint16_t keep_late;      // holds the fallback started with a kept frame still to come
+  uint16_t keep_caught;    // kept frames a hold waited for that still went out behind the sender's frame
+  uint16_t keep_held;      // holds started early so a kept frame goes behind the sender's frame on every cycle
 } race_telemetry_t;
 #define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
 #define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores

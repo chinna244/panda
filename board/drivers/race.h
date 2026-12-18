@@ -217,6 +217,7 @@ void race_reset(void) {
   race_errors_known = false;
   race_error_age = RACE_ERROR_MEMORY;
   race_guard_reset();
+  race_keep_reset();
   EXIT_CRITICAL();
 }
 
@@ -229,6 +230,11 @@ static void race_rx(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_num
       race_probe.active = false;
     }
     race_telemetry.probe = race_probe.active ? 1U : 0U;
+    for (uint8_t k = 0U; (slot->period_us != 0U) && (k < RACE_KEEPS); k++) {
+      if (race_is(slot, rx, bus_number, slot->keep_addrs[k])) {
+        race_keep_rx(slot, k, now - race_frame_us(rx, bus_number), now);  // and on: one may be the echo too
+      }
+    }
     if (race_is(slot, rx, bus_number, slot->addr)) {
       race_rx_sender(slot, rx, bus_number, now);
     } else if ((slot->period_us != 0U) && race_is(slot, rx, bus_number, slot->beacon_addr)) {
