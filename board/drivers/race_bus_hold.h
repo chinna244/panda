@@ -448,12 +448,29 @@ static void race_keep_rx(const RaceSlot *slot, uint8_t k, uint32_t start, uint32
   }
 }
 
+// The hold frames still pending are dropped: the one on the bus is the last (one that has begun is sent).
+static void race_hold_drop(const RaceSlot *slot) {
+  for (uint8_t i = 0U; i < RACE_HOLD_FRAMES; i++) {
+    if (race_hw_pending(slot->bus, RACE_BUF_HOLD + i)) {
+      race_hw_cancel(slot->bus, RACE_BUF_HOLD + i);
+    }
+  }
+}
+
+// A hold frame left the bus: queued again until race_hold_until. The first to leave after that takes the others with
+// it. They are pending behind it, and sent one after another they kept the bus RACE_HOLD_FRAMES - 1 frames past the
+// end every plan counts on (race_keep_plan, race_guard_blocks, the longest hold): 1 ms more of a hold timed to a read,
+// which nothing but the sender's own frame ends, with the receiver's frames and the sender's waiting behind it.
 static void race_hold_requeue(uint8_t buf, uint32_t now) {
   const RaceSlot *slot = race_cur_slot;
-  if (race_hold_sent && (slot != NULL) && (race_diff(race_hold_until, now) > 0) && (race_hold_queued < RACE_HOLD_QUEUE_MAX)) {
-    if (race_hw_resend(slot->bus, buf)) {
+  if (race_hold_sent && (slot != NULL)) {
+    if (race_diff(race_hold_until, now) <= 0) {
+      race_hold_drop(slot);
+    } else if ((race_hold_queued < RACE_HOLD_QUEUE_MAX) && race_hw_resend(slot->bus, buf)) {
       race_hold_queued += 1U;
       race_telemetry.hold_frames += 1U;
+    } else {
+      // as many as a hold may send, or the buffer is still busy
     }
   }
 }
@@ -462,11 +479,7 @@ static void race_hold_requeue(uint8_t buf, uint32_t now) {
 static void race_hold_end(const RaceSlot *slot, uint32_t now) {
   race_hold_until = now;
   race_hold_ended = now;
-  for (uint8_t i = 0U; i < RACE_HOLD_FRAMES; i++) {
-    if (race_hw_pending(slot->bus, RACE_BUF_HOLD + i)) {
-      race_hw_cancel(slot->bus, RACE_BUF_HOLD + i);
-    }
-  }
+  race_hold_drop(slot);
 }
 
 // At the sender's frame (start: its start on the bus): the hold, if one ran, is over. Returns
