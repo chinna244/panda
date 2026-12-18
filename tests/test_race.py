@@ -11,9 +11,12 @@ so the burst beats the panda's hold frames, and those beat the radar.
 """
 import ctypes
 import math
+import os
 import random
+import re
 import unittest
 
+import opendbc
 from opendbc.car.mazda.mazdacan import crz_info_checksum
 from opendbc.car.mazda.values import MazdaSafetyFlags
 from opendbc.car.structs import CarParams
@@ -110,7 +113,7 @@ EPS_FB = 0x6B2   # the angle EPS's feedback: the lowest ID on the bus
 EPS_PER = 12000
 EPS_US = 250
 BG_US = 250      # other senders' frames between the radar's ID and 0x6B2's: the hold keeps them back too
-STEER_GATE_US = 36000  # the panda refuses a steering frame once the last 0x6B2 is this old (opendbc mazda_angle.h)
+STEER_GATE_US = 48000  # the panda refuses a steering frame once the last 0x6B2 is this old (opendbc mazda_angle.h)
 
 
 class Feedback:
@@ -595,7 +598,7 @@ class TestRace(unittest.TestCase):
     self.assertLessEqual(frames * (HOLD_US + 6), 4000)
 
   # The angle EPS's feedback (0x6B2) against the hold. Owner's car, drive 00000200: holds every cycle for 30 s at a
-  # time, the read timed 9 ms after 0xFD; a quarter of the 0x6B2s lost and gaps past the panda's 36 ms steering gate,
+  # time, the read timed 9 ms after 0xFD; a quarter of the 0x6B2s lost and gaps past the panda's 48 ms steering gate,
   # steering refused. This bus: other senders' traffic at about 55 % and a burst every 100 ms; holds up to 5 ms.
   def feedback_bus(self, fb, beacon_off=3100):
     rng = random.Random(3)
@@ -617,11 +620,12 @@ class TestRace(unittest.TestCase):
         bus = self.feedback_bus(fb)
         self.run_bus(bus, 1500, op_accel_raw=4000)  # ours after every radar frame all the same
         after = RADAR + bus.held[0] * PERIOD
-        self.assertLess(fb.max_gap(after=after), STEER_GATE_US)
+        # inside three periods on this load, a period short of the steering gate
+        self.assertLess(fb.max_gap(after=after), 3 * EPS_PER)
         self.assertGreater(tel.guard_skips, 200)
         self.assertLess(tel.guard_skips, tel.holds / 3)  # about once a burst
         self.assertEqual(0, tel.hold_misses)  # a hold left out is not a hold lost
-        self.assertTrue(0 < tel.guard_late and tel.guard_gap_max < STEER_GATE_US)
+        self.assertTrue(0 < tel.guard_late and tel.guard_gap_max < 3 * EPS_PER < STEER_GATE_US)
 
   def test_the_feedback_on_time_never_stops_a_hold(self):
     held = []
@@ -664,7 +668,7 @@ class TestRace(unittest.TestCase):
     self.assertLess(tel.guard_skips, 300)
 
   def test_the_guard_is_off_once_the_feedback_stops(self):
-    # The EPS stops sending (lateral off): within the guard's 40 ms every at-risk cycle is held again.
+    # The EPS stops sending (lateral off): within the guard's 60 ms every at-risk cycle is held again.
     fb = Feedback(RADAR + 5000, bg_per=450, burst_n=16)
     bus = self.feedback_bus(fb)
     self.run_bus(bus, 600, op_accel_raw=4000)
@@ -674,6 +678,17 @@ class TestRace(unittest.TestCase):
     self.run_bus(bus, 1200, start=600, op_accel_raw=4000)
     self.assertLessEqual(tel.guard_skips, skips + 2)
     self.assertEqual(list(range(603, 1200)), [n for n in bus.held if n >= 603])
+
+  def test_the_guard_outlives_the_steering_gate(self):
+    # The guard must be on for every hold that starts while steering is still allowed: its live window past the
+    # panda's steering gate, here and in the opendbc this panda is built with.
+    def define(path, name):
+      with open(path) as f:
+        return int(re.search(rf"#define {name}\s+(\d+)", f.read()).group(1))
+    live = define(os.path.join(os.path.dirname(__file__), "..", "board", "drivers", "race_bus_hold.h"), "RACE_GUARD_LIVE_US")
+    gate = define(os.path.join(opendbc.INCLUDE_PATH, "opendbc", "safety", "modes", "mazda_angle.h"), "MAZDA_ANGLE_FB_MAX_AGE")
+    self.assertLessEqual(gate, STEER_GATE_US)
+    self.assertGreater(live, STEER_GATE_US)
 
   def test_no_feedback_no_guard(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 3100)

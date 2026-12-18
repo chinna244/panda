@@ -199,7 +199,7 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
 // ---- the feedback guard
 // The Mazda angle EPS's feedback (0x6B2, opendbc safety mazda_angle.h MAZDA_ANGLE_FB) is the lowest-priority frame on
 // the slot's bus. The EPS sends it every 12 ms from one mailbox and drops a new one while the last is still there, and
-// the panda refuses a steering frame once the last 0x6B2 it has is 36 ms old. A hold keeps it off the bus with every
+// the panda refuses a steering frame once the last 0x6B2 it has is 48 ms old. A hold keeps it off the bus with every
 // frame above the sender's, and what queued behind the hold goes first after it, so a 0x6B2 caught by a hold waits
 // out the hold and that backlog. Owner's car, drives 000001fe and 00000200: every 10 s with holds running lost 0x6B2s
 // (a quarter of them under 4.5 ms holds every cycle, the counter continuous: each one dropped because the one before
@@ -211,10 +211,12 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
 // the sender's value (our frame still goes out after it; decoded for the PX2G PCM). Never two at-risk cycles in a
 // row: a hold after one left out runs whatever the feedback's age.
 // The measurement's holds (race_cal.h) are its own and always run. Nothing changes for a car without the frame, nor
-// while the EPS sends none (not steering): the guard needs one within the last RACE_GUARD_LIVE_US.
+// while the EPS sends none (not steering): the guard needs one within the last RACE_GUARD_LIVE_US. That stays above
+// the steering gate, so the guard is on for every hold that starts while steering is still allowed; below it, a 0x6B2
+// gap between the two would turn the guard off and let holds run while steering still rests on the last frame.
 #define RACE_GUARD_ADDR 0x6B2U
 #define RACE_GUARD_HOLD_END_US 20000  // a hold must end within this of the last feedback frame
-#define RACE_GUARD_LIVE_US 40000      // older than the steering gate: the feedback has stopped, the guard is off
+#define RACE_GUARD_LIVE_US 60000      // five periods, past the 48 ms steering gate: the feedback has stopped, the guard is off
 #define RACE_GUARD_LATE_US 24000      // a feedback frame this long after the one before is late (two periods)
 #define RACE_GUARD_STREAM_US 100000   // a longer gap is the stream stopping, not a gap in it
 static bool race_guard_seen = false;     // a feedback frame has come under this mode
