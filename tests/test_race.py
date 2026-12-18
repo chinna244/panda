@@ -89,7 +89,9 @@ class Telemetry(ctypes.LittleEndianStructure):
                                                      "guard_late", "guard_gap_max", "keep_waits", "keep_late", "keep_caught",
                                                      "keep_yields")] + \
              [("gap_free", ctypes.c_uint32), ("gap_1ms", ctypes.c_uint16), ("gap_2ms", ctypes.c_uint16), ("gap_over", ctypes.c_uint16),
-              ("cal_answer", ctypes.c_uint8), ("cal_pending", ctypes.c_uint8)]
+              ("cal_answer", ctypes.c_uint8), ("cal_pending", ctypes.c_uint8),
+              ("shadow_sent", ctypes.c_uint32), ("shadow_us", ctypes.c_uint32), ("shadow_1ms", ctypes.c_uint16),
+              ("shadow_2ms", ctypes.c_uint16), ("shadow_max", ctypes.c_uint16), ("shadow_lost", ctypes.c_uint16)]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")
@@ -955,6 +957,33 @@ class TestShadow(unittest.TestCase):
     lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
     self.assertEqual(n + 1, hw_log_n.value)
     lib.race_test_tx_done(RACE_BUF_SHADOW, timer.value)
+
+  def test_the_copys_time_behind_the_radars_frame_is_counted(self):
+    # how long each cycle the radar's frame is the newest CRZ_CTRL on the bus: until ours has left it
+    self.ask(2)
+    for after in (300, 450, 1001, 2500, 1900):
+      timer.value += 20_000
+      lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
+      lib.race_test_tx_done(RACE_BUF_SHADOW, timer.value + after)
+      self.ask(2)
+    self.assertEqual((5, 300 + 450 + 1001 + 2500 + 1900, 3, 1, 2500, 0),
+                     (tel.shadow_sent, tel.shadow_us, tel.shadow_1ms, tel.shadow_2ms, tel.shadow_max, tel.shadow_lost))
+    # one still pending at the radar's next frame: that cycle has no copy, and the late one counts from its own frame
+    timer.value += 20_000
+    first = timer.value
+    lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
+    timer.value += 20_000
+    lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
+    lib.race_test_tx_done(RACE_BUF_SHADOW, first + 20_400)
+    self.assertEqual((6, 1, 20_400), (tel.shadow_sent, tel.shadow_lost, tel.shadow_max))
+    # a copy that was never built is none: nothing counted when the radar agrees
+    self.ask(0)
+    timer.value += 20_000
+    self.assertIsNone(self.radar(0))
+    self.assertEqual(6, tel.shadow_sent)
+    # and a mode change starts over
+    self.configure(RADAR_RACE)
+    self.assertEqual((0, 0, 0, 0), (tel.shadow_sent, tel.shadow_us, tel.shadow_max, tel.shadow_lost))
 
   def test_the_copy_leaves_the_race_buffers_alone(self):
     self.ask(2)

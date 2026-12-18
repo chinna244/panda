@@ -102,6 +102,14 @@ typedef struct __attribute__((packed)) {
   uint16_t gap_over;       // and over hold_gap_us, further than a hold reaches for
   uint8_t cal_answer;      // the last measurement's answer, RACE_READ_* + 1 (0: none under this mode yet)
   uint8_t cal_pending;     // it is not the read in use: an answer on none of the slot's reads moves the hold only once the next agrees (race_cal.h)
+  // appended, so readers of the 160 bytes before stay right: the shadow slot's copy (race_shadow.h). Until it has left
+  // the bus the sender's frame is the newest a receiver has, so this is how long a cycle the dash can show the radar's lead
+  uint32_t shadow_sent;    // copies that followed the sender's frame onto the bus,
+  uint32_t shadow_us;      // and how long after its end theirs came, us, summed (the mean: over shadow_sent)
+  uint16_t shadow_1ms;     // of those, over 1 ms after,
+  uint16_t shadow_2ms;     // and over 2 ms
+  uint16_t shadow_max;     // the longest, us
+  uint16_t shadow_lost;    // copies not sent: the one before was still pending at the sender's next frame
 } race_telemetry_t;
 #define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
 #define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores

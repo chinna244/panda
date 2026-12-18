@@ -168,6 +168,8 @@ void race_tx_done(uint8_t buf, uint32_t now) {
     race_telemetry.hold_done += 1U;
     race_telemetry.hold_last = now;
     race_hold_requeue(buf, now);
+  } else if (buf == RACE_BUF_SHADOW) {
+    shadow_tx_done(now);
   } else {
     // not a race buffer
   }
@@ -239,6 +241,7 @@ void race_reset(void) {
   race_op_held = false;
   race_op_stale = false;
   shadow_op_held = false;
+  shadow_pending = false;
   race_live = false;
   race_fire_pending = false;
   race_hold_armed = false;
