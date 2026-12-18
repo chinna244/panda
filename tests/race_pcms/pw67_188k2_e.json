@@ -1,0 +1,105 @@
+{
+ "pcm": "PW67-188K2-E",
+ "car": "MAZDA_CX5_2022",
+ "made_by": "openpilot/sunnypilot/system/race_probe/pcm_fixture.py",
+ "source": [
+  {
+   "route": "00000043--9fa3a161ab",
+   "commit": "dd8876f5d4",
+   "segments": 8,
+   "used_s": [
+    9.2,
+    455.3
+   ],
+   "cycles": 22770,
+   "unheld_samples": 3854,
+   "reads_in_use": [
+    {
+     "t_s": 9.1,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    },
+    {
+     "t_s": 259.5,
+     "kind": "timed",
+     "phase_us": 6226,
+     "source": "measured"
+    }
+   ]
+  }
+ ],
+ "beacon": {
+  "period_us": 20000.418,
+  "late_us": {
+   "p50": 58,
+   "p90": 260,
+   "p99": 691
+  }
+ },
+ "radar": {
+  "period_us": 19999.332,
+  "drift_us_per_cycle": -1.086,
+  "drift_from_can_us_per_cycle": -1.06,
+  "late_us": {
+   "p50": 298,
+   "p90": 903,
+   "p99": 1429
+  }
+ },
+ "keep": {
+  "0x21f": {
+   "clock": "pcm",
+   "drift_us_per_cycle": -0.01,
+   "start_us": {
+    "p5": 2600,
+    "p50": 3000,
+    "p95": 4600,
+    "samples": 3854
+   }
+  },
+  "0x21e": {
+   "clock": "own",
+   "drift_us_per_cycle": -1.58,
+   "fit_drift_us_per_cycle": [
+    -1.96
+   ],
+   "explained": [
+    0.999
+   ],
+   "late_us": {}
+  }
+ },
+ "train": {
+  "gap_us": {
+   "p10": 357,
+   "p50": 413,
+   "p90": 673,
+   "p99": 909
+  },
+  "gap_samples": 1014,
+  "train_us": 233,
+  "ids_after_radar": [
+   "0x76",
+   "0x75",
+   "0x78",
+   "0xfe",
+   "0x86",
+   "0x202",
+   "0x82",
+   "0x165"
+  ]
+ },
+ "reads": [
+  {
+   "route": "00000043--9fa3a161ab",
+   "t_s": 259.5,
+   "kind": "timed",
+   "phase_us": 6226,
+   "lo_us": 6027,
+   "width_us": 398,
+   "renew": 3,
+   "radar_after_beacon_us": 12131
+  }
+ ]
+}

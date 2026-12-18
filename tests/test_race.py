@@ -87,7 +87,7 @@ class Telemetry(ctypes.LittleEndianStructure):
              [(n, ctypes.c_uint16) for n in ("hold_slips", "sender_early", "sender_jitter", "gap_max", "hold_cut",
                                                      "hold_lead", "hold_span_max", "hold_far", "guard_skips", "guard_kept",
                                                      "guard_late", "guard_gap_max", "keep_waits", "keep_late", "keep_caught",
-                                                     "keep_held")]
+                                                     "keep_yields")]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")
@@ -168,13 +168,17 @@ class Bus:
   sent whenever the bus is otherwise free."""
 
   def __init__(self, test, radar_phase, beacon_phase, radar_per=PERIOD, beacon_per=PERIOD, beacon_late=lambda n: 0, train_us=0,
-               read_us=READ_US, radar_late=lambda n: 0, irq_late=lambda n: 0, fb=None, keep_us=None, dsc_us=None, keep_jitter=0):
+               read_us=READ_US, radar_late=lambda n: 0, irq_late=lambda n: 0, fb=None, keep_us=None, dsc_us=None, keep_jitter=0,
+               keep_late=None, dsc_late=None):
     self.fb = fb
     # keep_us: the PCM's CRZ_EVENTS goes on the bus, due this long after 0xFD's tick (its next 5 ms transmit tick), and
     # carries the echo; dsc_us: the DSC's 0x21E is due this long after the tick. Both wait for anything with a lower
     # ID; each is up to keep_jitter late, at random. Without keep_us CRZ_EVENTS only reports the echo, off the bus.
+    # keep_late, dsc_late: how late each is in cycle n instead (dsc_late None: no 0x21E in that cycle).
     self.keep_us, self.dsc_us, self.keep_jitter = keep_us, dsc_us, keep_jitter
     self.keep_rnd = random.Random(7)
+    self.keep_late = keep_late or (lambda n: self.keep_rnd.randint(0, self.keep_jitter))
+    self.dsc_late = dsc_late or (lambda n: self.keep_rnd.randint(0, self.keep_jitter))
     self.keep_log = []  # per cycle with keep_us: (n, frame, due, start, radar due, radar start)
     self.radar_start = None
     self.free = None              # when the last cycle left the bus
@@ -255,9 +259,9 @@ class Bus:
     t = min(radar, beacon)
     keep_due = {}  # frame: when due, until it has gone
     if self.keep_us is not None:
-      keep_due[CRZ_EVENTS] = tick + self.keep_us + self.keep_rnd.randint(0, self.keep_jitter)
-    if self.dsc_us is not None:
-      keep_due[DSC_BRAKE] = tick + self.dsc_us + self.keep_rnd.randint(0, self.keep_jitter)
+      keep_due[CRZ_EVENTS] = tick + self.keep_us + self.keep_late(n)
+    if self.dsc_us is not None and (late := self.dsc_late(n)) is not None:
+      keep_due[DSC_BRAKE] = tick + self.dsc_us + late
     keep_start = {}
     if keep_due:
       t = min(t, *keep_due.values())
@@ -514,11 +518,11 @@ class TestRace(unittest.TestCase):
     self.assertLess(tel.hold_misses, 5)
     self.assertLess(abs(tel.sender_per_q8 / 256 - (PERIOD - 0.5)), 0.05)
 
-  # The PCM's CRZ_EVENTS goes out on its 5 ms transmit tick after the burst, the DSC's 0x21E soon after, each a little
-  # late at random. A hold timed to a read between them and the radar's frame put them behind the radar's frame on
-  # some cycles and not others, and the radar ended cruise over it within 2 s (route ff7df7d6f9c3403b/00000043:
-  # PW67-188K2-E, read 6.2 ms after 0xFD, FCW_ALARM 6).
-  KEEP_AFTER_TICK, DSC_AFTER_TICK, PW67_READ, KEEP_JITTER = 5100, 5450, 6226, 200
+  # The PCM's CRZ_EVENTS goes out on its 5 ms transmit tick, 2.6-4.6 ms after 0xFD on PW67-188K2-E, the DSC's 0x21E
+  # near it. A hold timed to the read 6.2 ms after 0xFD that held them back ended cruise (route
+  # ff7df7d6f9c3403b/00000043, FCW_ALARM 6): the hold waits for them instead.
+  KEEP_AFTER_TICK, DSC_AFTER_TICK, PW67_READ, KEEP_JITTER = 2600, 3000, 6226, 2000
+  HELD_BACK_US = 1000   # a kept frame starting this much after it was due was held back (the radar's frame and ours: ~0.7 ms)
 
   def drift_across_the_kept_frames(self, cycles=10500, keep=True):
     """The radar drifting 1 us a cycle from 3.5 ms ahead of 0xFD's tick, unheld while the panda learns its period, to
@@ -531,19 +535,21 @@ class TestRace(unittest.TestCase):
       self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
     return bus
 
-  def test_a_hold_keeps_the_pcms_frames_in_one_order(self):
-    # Each kept frame goes the same way round the radar's frame every cycle: first while the hold can wait for it,
-    # behind (the hold started early to catch it for sure) once it is due too close to the radar's frame, with one
-    # switch between them as the radar's frame drifts. The read is still never the radar's.
+  def held_back(self, bus, addr):
+    held = set(bus.held)
+    return [n for n, a, due, start, _, _ in bus.keep_log if a == addr and n in held and start - due > self.HELD_BACK_US]
+
+  def test_a_hold_never_holds_back_the_pcms_frames(self):
+    # Across the drift every hold that would start ahead of CRZ_EVENTS or 0x21E waits for it. Where the radar's frame
+    # gets the bus first meanwhile, ours follows it and is still the one read.
     bus = self.drift_across_the_kept_frames()
-    self.assertGreater(tel.holds, 4000)
-    self.assertGreater(tel.keep_held, 500)
-    for addr in (CRZ_EVENTS, DSC_BRAKE):
-      self.assertGreater(len(pushed_behind(bus, addr)), 500)  # the burst's own order, kept the same way
-      self.assertLessEqual(len(order_flips(bus, addr)), 1, hex(addr))
-    self.assertEqual(0, tel.keep_caught)
-    self.assertEqual([], bus.stale)
-    self.assertEqual(0, tel.hold_misses)
+    self.assertGreater(tel.holds, 1500)
+    self.assertGreater(tel.keep_waits, 300)
+    self.assertGreater(tel.keep_yields, 0)
+    # one due right at the latest start the read allows, kept back by the radar's frame and ours, may still be caught
+    self.assertLessEqual(len(self.held_back(bus, CRZ_EVENTS)) + len(self.held_back(bus, DSC_BRAKE)), 2)
+    self.assertLessEqual(len(bus.stale), 1)
+    self.assertLessEqual(tel.hold_misses, 1)
 
   def test_kept_frames_change_nothing_a_hold_never_reaches(self):
     # The burst's hold (q = 19) and one timed 4 ms before 0xFD (q = 4, PXFG and PXM7) both end long before CRZ_EVENTS
@@ -559,10 +565,10 @@ class TestRace(unittest.TestCase):
           for n in range(700):
             self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
           runs.append((tel.holds, tel.hold_hits, tel.hold_misses, tel.read, tel.read_moves, bus.held, bus.stale))
-          self.assertEqual((0, 0, 0, 0), (tel.keep_waits, tel.keep_late, tel.keep_caught, tel.keep_held))
+          self.assertEqual((0, 0, 0, 0), (tel.keep_waits, tel.keep_late, tel.keep_caught, tel.keep_yields))
         self.assertGreater(runs[0][0], 500)
         self.assertEqual(runs[0], runs[1])
-        self.assertEqual([], order_flips(bus, CRZ_EVENTS))
+        self.assertEqual([], self.held_back(bus, CRZ_EVENTS))
 
   def test_a_kept_frame_that_stops_does_not_stop_the_hold(self):
     # CRZ_EVENTS and 0x21E learned, then gone (the PCM stops sending): the hold waits for them only until just ahead of

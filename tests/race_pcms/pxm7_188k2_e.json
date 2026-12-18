@@ -1,0 +1,244 @@
+{
+ "pcm": "PXM7-188K2-E",
+ "car": "MAZDA_CX9_2021",
+ "made_by": "openpilot/sunnypilot/system/race_probe/pcm_fixture.py",
+ "source": [
+  {
+   "route": "0000000e--957abc66f5",
+   "commit": "3b4ac5708f",
+   "segments": 23,
+   "used_s": [
+    9.3,
+    1354.0
+   ],
+   "cycles": 68539,
+   "unheld_samples": 12243,
+   "reads_in_use": [
+    {
+     "t_s": 9.1,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    },
+    {
+     "t_s": 602.4,
+     "kind": "timed",
+     "phase_us": 15894,
+     "source": "measured"
+    },
+    {
+     "t_s": 974.1,
+     "kind": "timed",
+     "phase_us": 16178,
+     "source": "measured"
+    },
+    {
+     "t_s": 1360.9,
+     "kind": "timed",
+     "phase_us": 15798,
+     "source": "measured"
+    }
+   ]
+  },
+  {
+   "route": "0000000f--b675417667",
+   "commit": "3b4ac5708f",
+   "segments": 26,
+   "used_s": [
+    58.3,
+    1518.4
+   ],
+   "cycles": 75897,
+   "unheld_samples": 11090,
+   "reads_in_use": [
+    {
+     "t_s": 0.9,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    },
+    {
+     "t_s": 6.0,
+     "kind": "timed",
+     "phase_us": 15798,
+     "source": "seed"
+    },
+    {
+     "t_s": 10.9,
+     "kind": "none",
+     "phase_us": null,
+     "source": "measured"
+    },
+    {
+     "t_s": 170.5,
+     "kind": "timed",
+     "phase_us": 15620,
+     "source": "measured"
+    },
+    {
+     "t_s": 690.7,
+     "kind": "timed",
+     "phase_us": 15863,
+     "source": "measured"
+    },
+    {
+     "t_s": 882.5,
+     "kind": "timed",
+     "phase_us": 16087,
+     "source": "measured"
+    },
+    {
+     "t_s": 935.3,
+     "kind": "timed",
+     "phase_us": 15784,
+     "source": "measured"
+    }
+   ]
+  }
+ ],
+ "beacon": {
+  "period_us": 20000.629,
+  "late_us": {
+   "p50": 86,
+   "p90": 480,
+   "p99": 1642
+  }
+ },
+ "radar": {
+  "period_us": 19999.836,
+  "drift_us_per_cycle": -0.793,
+  "drift_from_can_us_per_cycle": -0.74,
+  "late_us": {
+   "p50": 95,
+   "p90": 457,
+   "p99": 1361
+  }
+ },
+ "keep": {
+  "0x21f": {
+   "clock": "pcm",
+   "drift_us_per_cycle": 0.01,
+   "start_us": {
+    "p5": 2100,
+    "p50": 4200,
+    "p95": 5200,
+    "samples": 23333
+   }
+  },
+  "0x21e": {
+   "clock": "own",
+   "drift_us_per_cycle": -0.52,
+   "fit_drift_us_per_cycle": [
+    -0.09,
+    -0.32
+   ],
+   "explained": [
+    0.928,
+    0.963
+   ],
+   "late_us": {}
+  }
+ },
+ "train": {
+  "gap_us": {
+   "p10": 412,
+   "p50": 420,
+   "p90": 652,
+   "p99": 1142
+  },
+  "gap_samples": 5698,
+  "train_us": 212,
+  "ids_after_radar": [
+   "0xfe",
+   "0x75",
+   "0x8a",
+   "0x86",
+   "0x20a",
+   "0x202",
+   "0x165",
+   "0x82"
+  ]
+ },
+ "reads": [
+  {
+   "route": "0000000e--957abc66f5",
+   "t_s": 602.4,
+   "kind": "timed",
+   "phase_us": 15894,
+   "lo_us": 15652,
+   "width_us": 484,
+   "renew": 3,
+   "radar_after_beacon_us": 1356
+  },
+  {
+   "route": "0000000e--957abc66f5",
+   "t_s": 974.1,
+   "kind": "timed",
+   "phase_us": 16178,
+   "lo_us": 15942,
+   "width_us": 472,
+   "renew": 3,
+   "radar_after_beacon_us": 11461
+  },
+  {
+   "route": "0000000e--957abc66f5",
+   "t_s": 1360.9,
+   "kind": "timed",
+   "phase_us": 15798,
+   "lo_us": 15550,
+   "width_us": 496,
+   "renew": 3,
+   "radar_after_beacon_us": 18583
+  },
+  {
+   "route": "0000000f--b675417667",
+   "t_s": 10.9,
+   "kind": "none",
+   "phase_us": null,
+   "lo_us": 15735,
+   "width_us": 775,
+   "renew": 3,
+   "radar_after_beacon_us": 16301
+  },
+  {
+   "route": "0000000f--b675417667",
+   "t_s": 170.5,
+   "kind": "timed",
+   "phase_us": 15620,
+   "lo_us": 15453,
+   "width_us": 335,
+   "renew": 3,
+   "radar_after_beacon_us": 9397
+  },
+  {
+   "route": "0000000f--b675417667",
+   "t_s": 690.7,
+   "kind": "timed",
+   "phase_us": 15863,
+   "lo_us": 15849,
+   "width_us": 28,
+   "renew": 3,
+   "radar_after_beacon_us": 3369
+  },
+  {
+   "route": "0000000f--b675417667",
+   "t_s": 882.5,
+   "kind": "timed",
+   "phase_us": 16087,
+   "lo_us": 15856,
+   "width_us": 463,
+   "renew": 3,
+   "radar_after_beacon_us": 14624
+  },
+  {
+   "route": "0000000f--b675417667",
+   "t_s": 935.3,
+   "kind": "timed",
+   "phase_us": 15784,
+   "lo_us": 15577,
+   "width_us": 415,
+   "renew": 3,
+   "radar_after_beacon_us": 12530
+  }
+ ]
+}

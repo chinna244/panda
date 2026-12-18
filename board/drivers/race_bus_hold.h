@@ -134,53 +134,50 @@ static void race_hold_frame(const RaceSlot *slot, CANPacket_t *h) {
 }
 
 // ---- frames kept in their place
-// A hold keeps every frame above hold_addr off the bus, not only the sender's. One that would have gone out ahead of the
-// sender's frame then goes behind it, and only on the cycles the hold starts before it: as the sender drifts the order
-// flips cycle to cycle. A receiver reading that frame on its own schedule sees it late on some cycles and on time on
-// others. The Mazda radar reads the PCM's CRZ_EVENTS so, and ended cruise (FCW_ALARM 6) within 0.7-2 s of that under a
-// hold timed to a read 6.2 ms after 0xFD, 1 ms after CRZ_EVENTS goes out (PW67-188K2-E, route ff7df7d6f9c3403b/00000043).
-// The burst's hold, which puts CRZ_EVENTS behind the radar's frame on every cycle, it never minded.
-// So the slot's keep_addrs are placed against the beacon, and each kept frame a hold would reach goes the same way on
-// every cycle: first, the hold waiting for it to go out and then starting at once (hold frames beat the sender's in
-// arbitration, so one queued before the sender's frame is still in time), or behind, the hold starting early enough to
-// keep it back for sure. A hold can wait only until RACE_KEEP_MARGIN_US before the sender's earliest start, and held
-// for many cycles the sender is only known to come no earlier than that: so a frame goes first while it is due
-// RACE_KEEP_SWITCH_US ahead of that limit, and behind once it is due past it, and keeps its way in between.
+// A hold keeps every frame above hold_addr off the bus, not only the sender's: one due while it runs goes out late, after
+// the hold. The Mazda radar reads the PCM's CRZ_EVENTS and the DSC's 0x21E, both due a few ms after 0xFD, on its own
+// schedule. Under a hold timed to a read 6.2 ms after 0xFD that ran across them it ended cruise (FCW_ALARM 6) twice in
+// 55 s, each time as the hold began to catch one of them (PW67-188K2-E, route ff7df7d6f9c3403b/00000043): once
+// CRZ_EVENTS on some cycles, once 0x21E. Holds that never reach them (the burst's, one timed 4 ms before 0xFD) it never
+// minded, and neither the order alone nor a steady delay explains both drops. So a hold leaves them alone.
+// The slot's keep_addrs are placed against the beacon, and a hold that would start ahead of one waits for it to go out,
+// then starts at once. It waits until the latest start that still covers the read if the sender's frame gets in
+// first: ours follows the sender's frame at once and is done RACE_KEEP_ROOM_US and two frames before the read. Holds
+// to the beacon never wait: the beacon comes first. The sender's frame going first is no miss: ours goes after it.
 // Nothing changes for a hold that ends before such a frame is due or starts after it.
 #define RACE_KEEP_JITTER_US 50    // a kept frame's lateness is taken this much larger than seen
-#define RACE_KEEP_MARGIN_US 100   // a hold still waiting this long before the sender's earliest start starts anyway
-#define RACE_KEEP_SWITCH_US 400   // how far inside that limit a frame kept behind must be due to go first again
+#define RACE_KEEP_ROOM_US 500U    // what may get the bus between the sender's frame, ours and the read (a train)
 #define RACE_KEEP_ARM_US 50       // a fallback closer than this to now starts the hold at once
+#define RACE_KEEP_EARLY_US 2000   // a kept frame this far ahead of its place is the last cycle's
 #define RACE_KEEP_BACKLOG_US 3000  // a kept frame starting this soon after a hold ended may have queued behind it
 // Where each kept frame starts, us after the beacon's start: the earliest of its unheld frames, drifting up slowly to
-// later ones (a frame only ever starts late). The PCM sends CRZ_EVENTS on the beacon's own clock, and a hold timed between
-// the sender's frame and the read can keep it back for thousands of cycles in a row: a schedule of its own would be lost
-// by the time the sender's frame drifts past it, which is when it is needed.
+// later ones (a frame only ever starts late). The PCM sends CRZ_EVENTS on the beacon's own clock; the DSC's 0x21E drifts
+// against it by under 2 us a cycle, which the place follows.
 #define RACE_KEEP_LEARNED 8U      // unheld frames before a kept frame's place is trusted
 #define RACE_KEEP_FOLLOW 16U      // a later start moves the place 1/16 of the way
 static uint32_t race_keep_off[RACE_KEEPS];
 static uint32_t race_keep_late[RACE_KEEPS];  // the latest an unheld one has started after its place, us (wears off)
+static uint32_t race_keep_due[RACE_KEEPS];   // where the armed hold expects each
 static uint16_t race_keep_n[RACE_KEEPS];
-static uint8_t race_keep_behind = 0U;     // bit k: keep_addrs[k] goes behind the sender's frame (else first)
 static uint32_t race_hold_ended = 0U;     // when the last hold's frames stopped
-static bool race_keep_moved = false;      // the hold planned starts earlier to keep a frame behind
-static uint8_t race_keep_risk = 0U;       // bit k: keep_addrs[k] is due inside the armed hold and ahead of the sender's frame
-static uint8_t race_keep_wait = 0U;       // of those, the ones not yet on the bus
+static uint8_t race_keep_risk = 0U;       // bit k: keep_addrs[k] is due inside the armed hold
+static uint8_t race_keep_wait = 0U;       // of those, the ones the hold waits for that are not yet on the bus
 static uint8_t race_keep_got = 0U;        // kept frames that went out since the hold was planned
 static bool race_hold_deferred = false;   // the hold's timer ran with a kept frame still to come
+static bool race_hold_waited = false;     // the running hold started after waiting for one
 static uint32_t race_hold_latest = 0U;    // and the hold starts by then whatever comes
 
 static void race_keep_reset(void) {
   (void)memset(race_keep_off, 0, sizeof(race_keep_off));
   (void)memset(race_keep_n, 0, sizeof(race_keep_n));
   (void)memset(race_keep_late, 0, sizeof(race_keep_late));
-  race_keep_behind = 0U;
+  (void)memset(race_keep_due, 0, sizeof(race_keep_due));
   race_hold_ended = 0U;
-  race_keep_moved = false;
   race_keep_risk = 0U;
   race_keep_wait = 0U;
   race_keep_got = 0U;
   race_hold_deferred = false;
+  race_hold_waited = false;
   race_hold_latest = 0U;
 }
 
@@ -192,34 +189,21 @@ static uint32_t race_popcount8(uint8_t x) {
   return n;
 }
 
-// Where each kept frame goes in the hold planned at now from *start (the sender's earliest start next, the hold's end
-// at until, at most longest long): returns the ones it waits for, and moves *start earlier for one kept behind.
-static uint8_t race_keep_plan(const RaceSlot *slot, uint32_t now, uint32_t *start, uint32_t next, uint32_t until,
-                              int32_t longest) {
+// The kept frames a hold from start to until reaches (race_keep_risk), and of those the ones it waits for: due before
+// latest, the latest it can start.
+static uint8_t race_keep_plan(const RaceSlot *slot, uint32_t start, uint32_t until, uint32_t latest) {
   uint8_t wait = 0U;
-  uint32_t latest = next - RACE_KEEP_MARGIN_US;
+  race_keep_risk = 0U;
   for (uint8_t k = 0U; (k < RACE_KEEPS) && race_track_locked(&race_beacon); k++) {
-    uint8_t bit = (uint8_t)(1U << k);
     if ((slot->keep_addrs[k] != 0U) && (race_keep_n[k] >= RACE_KEEP_LEARNED)) {
-      uint32_t due = race_nearest(slot, race_track_next(&race_beacon) + race_keep_off[k], next);
+      uint32_t due = race_nearest(slot, race_track_next(&race_beacon) + race_keep_off[k], start);
       uint32_t late = race_keep_late[k] + RACE_KEEP_JITTER_US;
-      uint32_t catch_at = due - RACE_KEEP_MARGIN_US;
-      bool reached = (race_diff(due + late, *start) > 0) && (race_diff(until, due) > 0);
-      bool can_wait = race_diff(latest, due) > 0;
-      bool can_catch = (race_diff(until, catch_at) <= longest) && (race_diff(catch_at, now) > 1000);  // still armed
-      if (!reached) {
-        race_keep_behind &= (uint8_t)~bit;  // clear of the hold: it goes as it would without the race
-      } else if (((race_keep_behind & bit) == 0U) ? !can_wait : (can_catch && (race_diff(latest - RACE_KEEP_SWITCH_US, due) <= 0))) {
-        race_keep_behind |= bit;
-        if (can_catch && (race_diff(*start, catch_at) > 0)) {
-          *start = catch_at;
-          race_keep_moved = true;
+      race_keep_due[k] = due;
+      if ((race_diff(due + late, start) > 0) && (race_diff(until, due) > 0)) {
+        race_keep_risk |= (uint8_t)(1U << k);
+        if (race_diff(latest, due) > 0) {
+          wait |= (uint8_t)(1U << k);
         }
-      } else if (can_wait) {
-        race_keep_behind &= (uint8_t)~bit;
-        wait |= bit;
-      } else {
-        race_keep_behind |= bit;  // neither waited for nor caught for sure: the telemetry counts it if it gets caught
       }
     }
   }
@@ -277,12 +261,10 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   race_keep_wait = 0U;
   race_keep_got = 0U;
   race_hold_deferred = false;
-  race_keep_moved = false;
-  if (due && !race_cal_active) {
-    int32_t longest_keep = RACE_HOLD_MAX_US + (int32_t)MIN(race_track_spread(&race_sender), RACE_HOLD_MAX_MORE_US);
-    race_keep_wait = race_keep_plan(slot, now, &start, next, beacon + over, longest_keep);
-    race_keep_risk = race_keep_wait;
-    race_hold_latest = next - RACE_KEEP_MARGIN_US;
+  if (due && !race_cal_active && !to_beacon) {
+    // the latest start from which ours, following the sender's frame at once, is still done before the read
+    race_hold_latest = beacon - half - (2U * race_sender_dur) - RACE_KEEP_ROOM_US;
+    race_keep_wait = race_keep_plan(slot, start, beacon + over, race_hold_latest);
   }
   if (due && (race_diff(start, now) > 1000)) {
     race_hold_beacon = beacon;
@@ -290,9 +272,6 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
     race_hold_to_beacon = to_beacon;
     race_hw_timer_arm(RACE_TIMER_HOLD, start);
     race_hold_armed = true;
-    if (race_keep_moved) {
-      race_telemetry.keep_held = race_count16(race_telemetry.keep_held);
-    }
     if (!race_cal_active) {
       uint32_t span = (uint32_t)CLAMP(race_diff(race_hold_until, start), 0, 0xFFFF);
       race_telemetry.hold_lead = (uint16_t)CLAMP(race_diff(next, start), 0, 0xFFFF);
@@ -401,6 +380,7 @@ void race_timer_hold(void) {
       if (race_hold_deferred && (race_keep_wait != 0U)) {
         race_telemetry.keep_late = race_count16(race_telemetry.keep_late);
       }
+      race_hold_waited = race_hold_deferred;
       race_hold_deferred = false;
       race_hold_armed = false;
       begin = true;
@@ -445,9 +425,12 @@ static void race_keep_rx(const RaceSlot *slot, uint8_t k, uint32_t start, uint32
   }
   bool begin = false;
   ENTER_CRITICAL();
-  race_keep_got |= (uint8_t)(1U << k);
-  race_keep_wait &= (uint8_t)~(1U << k);
+  if (race_diff(start, race_keep_due[k]) > -RACE_KEEP_EARLY_US) {  // not the last cycle's, gone before the plan
+    race_keep_got |= (uint8_t)(1U << k);
+    race_keep_wait &= (uint8_t)~(1U << k);
+  }
   if (race_hold_armed && race_hold_deferred && (race_keep_wait == 0U)) {
+    race_hold_waited = true;
     race_hold_deferred = false;
     race_hold_armed = false;
     begin = true;
@@ -492,7 +475,10 @@ static bool race_hold_stop(const RaceSlot *slot, uint32_t now, uint32_t start, u
       race_telemetry.keep_caught = race_count16(race_telemetry.keep_caught);
     }
     int32_t since = race_diff(start, race_hold_t0);
-    if (race_diff(start + dur, race_hold_beacon) <= 0) {
+    if (race_hold_waited && (since < 0)) {
+      // it waited for a kept frame and the sender's frame got the bus first: no miss, ours follows it before the read
+      race_telemetry.keep_yields = race_count16(race_telemetry.keep_yields);
+    } else if (race_diff(start + dur, race_hold_beacon) <= 0) {
       race_telemetry.hold_misses += 1U;  // the sender's frame got in ahead of the beacon
       if (since > RACE_HOLD_LATE_US) {
         race_telemetry.hold_slips = race_count16(race_telemetry.hold_slips);
@@ -509,6 +495,7 @@ static bool race_hold_stop(const RaceSlot *slot, uint32_t now, uint32_t start, u
     delayed = since > 0;
   }
   race_hold_sent = false;
+  race_hold_waited = false;
   return delayed;
 }
 

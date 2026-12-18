@@ -149,6 +149,11 @@ void race_tx_done(uint8_t buf, uint32_t now) {
 // hold. Firing comes first so nothing else queues ahead of ours meanwhile.
 static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_number, uint32_t now) {
   uint32_t dur = race_frame_us(rx, bus_number);
+  if (race_hold_armed && race_hold_deferred) {
+    race_telemetry.keep_yields = race_count16(race_telemetry.keep_yields);  // it waited for a kept frame: ours follows
+  }
+  race_hold_armed = false;
+  race_hold_deferred = false;
   bool delayed = race_hold_stop(slot, now, now - dur, dur);
   bool fire = true;
   uint32_t delay_us = race_cal_sender(slot, rx, now, dur, &fire);

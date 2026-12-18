@@ -1,0 +1,542 @@
+{
+ "pcm": "PX2G-188K2-H",
+ "car": "MAZDA_CX5_2022",
+ "made_by": "openpilot/sunnypilot/system/race_probe/pcm_fixture.py",
+ "source": [
+  {
+   "route": "000001f3--083c67e6d6",
+   "commit": "60fe6e7109",
+   "segments": 29,
+   "used_s": [
+    9.1,
+    1694.0
+   ],
+   "cycles": 84668,
+   "unheld_samples": 15271,
+   "reads_in_use": [
+    {
+     "t_s": 0.9,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    }
+   ]
+  },
+  {
+   "route": "000001f4--4c5cdd3567",
+   "commit": "60fe6e7109",
+   "segments": 16,
+   "used_s": [
+    8.1,
+    915.2
+   ],
+   "cycles": 45742,
+   "unheld_samples": 9159,
+   "reads_in_use": [
+    {
+     "t_s": 0.9,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    }
+   ]
+  },
+  {
+   "route": "000001f5--9c3763307f",
+   "commit": "60fe6e7109",
+   "segments": 30,
+   "used_s": [
+    7.7,
+    1788.7
+   ],
+   "cycles": 89382,
+   "unheld_samples": 17580,
+   "reads_in_use": [
+    {
+     "t_s": 0.8,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    }
+   ]
+  },
+  {
+   "route": "000001f8--2c730162dd",
+   "commit": "7910127793",
+   "segments": 8,
+   "used_s": [
+    9.2,
+    451.2
+   ],
+   "cycles": 22550,
+   "unheld_samples": 4966,
+   "reads_in_use": [
+    {
+     "t_s": 9.1,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    }
+   ]
+  },
+  {
+   "route": "000001f9--43d1efcf4a",
+   "commit": "c11614a138",
+   "segments": 6,
+   "used_s": [
+    7.2,
+    352.8
+   ],
+   "cycles": 17636,
+   "unheld_samples": 3292,
+   "reads_in_use": [
+    {
+     "t_s": 7.1,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    },
+    {
+     "t_s": 10.9,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "measured"
+    }
+   ]
+  },
+  {
+   "route": "000001fa--b66df8b318",
+   "commit": "b3a49186ee",
+   "segments": 2,
+   "used_s": [
+    7.2,
+    84.3
+   ],
+   "cycles": 4218,
+   "unheld_samples": 689,
+   "reads_in_use": [
+    {
+     "t_s": 7.1,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "seed"
+    },
+    {
+     "t_s": 17.6,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "measured"
+    }
+   ]
+  },
+  {
+   "route": "000001fb--cdc574e2fa",
+   "commit": "f6b09877e9",
+   "segments": 16,
+   "used_s": [
+    7.3,
+    908.5
+   ],
+   "cycles": 45400,
+   "unheld_samples": 9435,
+   "reads_in_use": [
+    {
+     "t_s": 7.1,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "seed"
+    },
+    {
+     "t_s": 11.3,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "measured"
+    }
+   ]
+  },
+  {
+   "route": "000001fe--128f420b73",
+   "commit": "3b6c53852f",
+   "segments": 12,
+   "used_s": [
+    9.1,
+    687.7
+   ],
+   "cycles": 34381,
+   "unheld_samples": 7741,
+   "reads_in_use": [
+    {
+     "t_s": 9.0,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "seed"
+    },
+    {
+     "t_s": 13.5,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "measured"
+    },
+    {
+     "t_s": 687.7,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    }
+   ]
+  },
+  {
+   "route": "00000200--62376edc74",
+   "commit": "3b6c53852f",
+   "segments": 19,
+   "used_s": [
+    9.1,
+    1130.8
+   ],
+   "cycles": 56522,
+   "unheld_samples": 9399,
+   "reads_in_use": [
+    {
+     "t_s": 9.0,
+     "kind": "timed",
+     "phase_us": 11158,
+     "source": "seed"
+    },
+    {
+     "t_s": 36.9,
+     "kind": "timed",
+     "phase_us": 9135,
+     "source": "measured"
+    },
+    {
+     "t_s": 158.1,
+     "kind": "timed",
+     "phase_us": 10990,
+     "source": "measured"
+    },
+    {
+     "t_s": 493.7,
+     "kind": "timed",
+     "phase_us": 11051,
+     "source": "measured"
+    },
+    {
+     "t_s": 586.3,
+     "kind": "timed",
+     "phase_us": 8896,
+     "source": "measured"
+    },
+    {
+     "t_s": 739.6,
+     "kind": "timed",
+     "phase_us": 11121,
+     "source": "measured"
+    }
+   ]
+  },
+  {
+   "route": "00000202--1a1a2cccb1",
+   "commit": "50984bd6b4",
+   "segments": 27,
+   "used_s": [
+    7.2,
+    1604.2
+   ],
+   "cycles": 80173,
+   "unheld_samples": 15424,
+   "reads_in_use": [
+    {
+     "t_s": 7.1,
+     "kind": "timed",
+     "phase_us": 11121,
+     "source": "seed"
+    },
+    {
+     "t_s": 11.5,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "measured"
+    }
+   ]
+  },
+  {
+   "route": "00000203--86dad728b8",
+   "commit": "50984bd6b4",
+   "segments": 10,
+   "used_s": [
+    8.0,
+    577.9
+   ],
+   "cycles": 28887,
+   "unheld_samples": 5581,
+   "reads_in_use": [
+    {
+     "t_s": 0.8,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    },
+    {
+     "t_s": 7.9,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "seed"
+    },
+    {
+     "t_s": 235.9,
+     "kind": "burst",
+     "phase_us": null,
+     "source": "measured"
+    }
+   ]
+  }
+ ],
+ "beacon": {
+  "period_us": 20001.426,
+  "late_us": {
+   "p50": 70,
+   "p90": 272,
+   "p99": 701
+  }
+ },
+ "radar": {
+  "period_us": 20000.066,
+  "drift_us_per_cycle": -1.359,
+  "drift_from_can_us_per_cycle": -1.47,
+  "late_us": {
+   "p50": 82,
+   "p90": 423,
+   "p99": 1854
+  }
+ },
+ "keep": {
+  "0x21f": {
+   "clock": "pcm",
+   "drift_us_per_cycle": -0.0,
+   "start_us": {
+    "p5": 1900,
+    "p50": 2800,
+    "p95": 4200,
+    "samples": 98537
+   }
+  },
+  "0x21e": {
+   "clock": "own",
+   "drift_us_per_cycle": -1.87,
+   "fit_drift_us_per_cycle": [
+    -1.79,
+    -2.03,
+    -1.8,
+    -1.89,
+    -1.95,
+    -1.05,
+    -2.05,
+    -1.74,
+    -2.0,
+    -2.04,
+    -1.89
+   ],
+   "explained": [
+    0.892,
+    0.956,
+    0.902,
+    0.998,
+    0.994,
+    1.0,
+    0.984,
+    0.979,
+    0.958,
+    0.952,
+    0.997
+   ],
+   "late_us": {
+    "p5": -600,
+    "p50": 100,
+    "p95": 2300,
+    "samples": 4899
+   }
+  }
+ },
+ "train": {
+  "gap_us": {
+   "p10": 410,
+   "p50": 418,
+   "p90": 849,
+   "p99": 1831
+  },
+  "gap_samples": 35752,
+  "train_us": 409,
+  "ids_after_radar": [
+   "0x76",
+   "0x75",
+   "0x86",
+   "0xfe",
+   "0x82",
+   "0x215",
+   "0x78",
+   "0x203"
+  ]
+ },
+ "reads": [
+  {
+   "route": "000001fa--b66df8b318",
+   "t_s": 17.6,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 101,
+   "width_us": 2278,
+   "renew": 3,
+   "radar_after_beacon_us": 12553
+  },
+  {
+   "route": "000001fb--cdc574e2fa",
+   "t_s": 11.3,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 113,
+   "width_us": 2187,
+   "renew": 3,
+   "radar_after_beacon_us": 12234
+  },
+  {
+   "route": "000001fb--cdc574e2fa",
+   "t_s": 887.4,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 101,
+   "width_us": 2319,
+   "renew": 3,
+   "radar_after_beacon_us": 6020
+  },
+  {
+   "route": "000001fe--128f420b73",
+   "t_s": 13.5,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 85,
+   "width_us": 2641,
+   "renew": 3,
+   "radar_after_beacon_us": 12054
+  },
+  {
+   "route": "000001fe--128f420b73",
+   "t_s": 151.6,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 14,
+   "width_us": 2840,
+   "renew": 3,
+   "radar_after_beacon_us": 3384
+  },
+  {
+   "route": "000001fe--128f420b73",
+   "t_s": 598.8,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 203,
+   "width_us": 2614,
+   "renew": 3,
+   "radar_after_beacon_us": 14015
+  },
+  {
+   "route": "00000200--62376edc74",
+   "t_s": 36.9,
+   "kind": "timed",
+   "phase_us": 9135,
+   "lo_us": 8973,
+   "width_us": 324,
+   "renew": 3,
+   "radar_after_beacon_us": 8240
+  },
+  {
+   "route": "00000200--62376edc74",
+   "t_s": 158.1,
+   "kind": "timed",
+   "phase_us": 10990,
+   "lo_us": 10808,
+   "width_us": 364,
+   "renew": 3,
+   "radar_after_beacon_us": 19604
+  },
+  {
+   "route": "00000200--62376edc74",
+   "t_s": 493.7,
+   "kind": "timed",
+   "phase_us": 11051,
+   "lo_us": 10879,
+   "width_us": 344,
+   "renew": 3,
+   "radar_after_beacon_us": 16092
+  },
+  {
+   "route": "00000200--62376edc74",
+   "t_s": 586.3,
+   "kind": "timed",
+   "phase_us": 8896,
+   "lo_us": 8641,
+   "width_us": 510,
+   "renew": 3,
+   "radar_after_beacon_us": 9619
+  },
+  {
+   "route": "00000200--62376edc74",
+   "t_s": 739.6,
+   "kind": "timed",
+   "phase_us": 11121,
+   "lo_us": 10844,
+   "width_us": 555,
+   "renew": 3,
+   "radar_after_beacon_us": 18422
+  },
+  {
+   "route": "00000202--1a1a2cccb1",
+   "t_s": 11.5,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 151,
+   "width_us": 3915,
+   "renew": 3,
+   "radar_after_beacon_us": 12212
+  },
+  {
+   "route": "00000202--1a1a2cccb1",
+   "t_s": 300.7,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 211,
+   "width_us": 2618,
+   "renew": 3,
+   "radar_after_beacon_us": 8155
+  },
+  {
+   "route": "00000202--1a1a2cccb1",
+   "t_s": 1525.2,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 86,
+   "width_us": 2273,
+   "renew": 3,
+   "radar_after_beacon_us": 11140
+  },
+  {
+   "route": "00000202--1a1a2cccb1",
+   "t_s": 1603.3,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 171,
+   "width_us": 3131,
+   "renew": 3,
+   "radar_after_beacon_us": 5697
+  },
+  {
+   "route": "00000203--86dad728b8",
+   "t_s": 235.9,
+   "kind": "burst",
+   "phase_us": null,
+   "lo_us": 113,
+   "width_us": 2130,
+   "renew": 3,
+   "radar_after_beacon_us": 15582
+  }
+ ]
+}
