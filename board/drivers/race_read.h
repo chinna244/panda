@@ -34,6 +34,7 @@ static RaceCycle race_cycles[RACE_READ_RING];
 static uint32_t race_cycle_head = 0U;   // the newest cycle
 static uint32_t race_cycle_count = 0U;  // cycles in a row with a frame of ours
 static uint32_t race_read_stale = 0U;   // stale echoes in a row
+static bool race_read_every_off = false;  // a race was lost under Every: not that again under this mode
 static uint32_t race_read_votes[RACE_READS];  // of those, the ones each read explains
 
 static void race_read_restart(void) {
@@ -48,6 +49,7 @@ static void race_read_reset(void) {
   race_read_kind = RACE_READ_BURST;
   race_read_phase = 0U;
   race_read_half = 0U;
+  race_read_every_off = false;
   race_read_restart();
 }
 
@@ -66,7 +68,7 @@ static bool race_read_ours(const CANPacket_t *echo) {
 
 // Whether the hold is already timed to the slot's read k (0: the one inside the burst).
 static bool race_read_is(const RaceSlot *slot, uint8_t k) {
-  bool is = (race_read_kind != RACE_READ_TIMED);
+  bool is = !race_read_timed() && (race_read_kind != RACE_READ_EVERY);
   if (k != 0U) {
     int32_t off = race_diff(race_read_phase, slot->period_us - slot->read_us[k]);
     is = (race_read_kind == RACE_READ_TIMED) && (off < (int32_t)RACE_READ_OVER_US) && (off > -(int32_t)RACE_READ_OVER_US);
@@ -127,7 +129,16 @@ static void race_read_echo(const RaceSlot *slot, const CANPacket_t *echo) {
           found = k;
         }
       }
-      if ((race_read_stale >= RACE_READ_STALE) && (explain == 1U) && !race_read_is(slot, found)) {
+      bool every = (race_read_kind == RACE_READ_EVERY);
+      if ((race_read_stale >= RACE_READ_STALE) && (((explain == 1U) && !race_read_is(slot, found)) || every)) {
+        // a receiver that checks every frame loses no race: one lost under Every has a read after all, the one
+        // that explains it or, with none that does, the burst's until the next stop measures
+        if (explain != 1U) {
+          found = 0U;
+        }
+        if (every) {
+          race_read_every_off = true;
+        }
         race_read_set((found == 0U) ? RACE_READ_BURST : RACE_READ_TIMED, slot->period_us - slot->read_us[found], 0U, RACE_CAL_SRC_ECHO);
         race_telemetry.read_moves += 1U;
         race_read_restart();  // the echo trails the move: judge it again once the ring has turned over

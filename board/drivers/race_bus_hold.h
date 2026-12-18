@@ -21,18 +21,30 @@ static uint32_t race_sender_dur = 0U;   // the sender's last frame, us on the bu
 // Where the receiver reads (race_cal.h measures it, race_read.h finds it from a lost race, openpilot
 // hands back what was measured on an earlier drive). In the beacon's burst, or not known: the hold
 // ends when the beacon is seen. Timed: race_read_phase after the beacon's start, on a free bus, and
-// the hold runs by the clock to just past it. None: the receiver checks each frame as it arrives
-// and needs no hold; it gets the burst's, which only moves the sender's frame.
+// the hold runs by the clock to just past it. None: no read was found where ours can be put; with
+// the place the measurement could not look at it is held for there (below), without one as for the burst.
 #define RACE_READ_BURST 0U
 #define RACE_READ_TIMED 1U
 #define RACE_READ_NONE 2U
+// Every: the receiver has no read of its own to hold for. It checks each frame as it finds it and drops the
+// sender's as a repeat of ours (a Denso PCM, every 5 ms), so ours right behind the sender's frame wins wherever
+// that falls, and no hold is armed. race_cal.h says how that is told from a read; race_read.h takes it back.
+#define RACE_READ_EVERY 3U
 static uint8_t race_read_kind = RACE_READ_BURST;
 static uint32_t race_read_phase = 0U;
 static uint32_t race_read_half = 0U;  // and how far either side of that it may be: the hold is that much longer
 
+// None comes with the one place the measurement could not look, the sender's own frame as it was then: a read
+// there is the only read such a receiver can have, and the sender's frame lands either side of it as the bus has
+// it jitter (sim, 2026-12-17: with no hold one radar frame in ten was taken). So that place is held for like a
+// timed read's, which costs holds only while the sender's frame is near it.
+static bool race_read_timed(void) {
+  return (race_read_kind == RACE_READ_TIMED) || ((race_read_kind == RACE_READ_NONE) && (race_read_half != 0U));
+}
+
 // The read in use, and who placed it (RACE_CAL_SRC_*): what the hold runs on is what the telemetry says.
 static void race_read_set(uint8_t kind, uint32_t phase_us, uint32_t half_us, uint8_t source) {
-  bool timed = kind == RACE_READ_TIMED;
+  bool timed = (kind == RACE_READ_TIMED) || (kind == RACE_READ_NONE);
   race_read_kind = kind;
   race_read_phase = timed ? phase_us : 0U;
   race_read_half = timed ? half_us : 0U;
@@ -135,7 +147,7 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   uint32_t beacon = 0U;
   race_hold_armed = false;
   race_hold_errors(slot);
-  bool to_beacon = (race_read_kind != RACE_READ_TIMED);
+  bool to_beacon = !race_read_timed();
   uint32_t half = to_beacon ? 0U : race_read_half;
   uint32_t over = to_beacon ? RACE_HOLD_OVER_US : (RACE_READ_OVER_US + half);
   bool locked = race_track_locked(&race_sender) && race_track_locked(&race_beacon);
@@ -155,6 +167,9 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
       start = (beacon + over) - (uint32_t)longest;
       race_telemetry.hold_cut = race_count16(race_telemetry.hold_cut);
     }
+  }
+  if (race_read_kind == RACE_READ_EVERY) {
+    due = false;
   }
   if (race_cal_active) {
     due = locked && (race_cal_hold_us != 0U);
@@ -181,24 +196,89 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   race_telemetry.hold_due = race_hold_armed ? 1U : 0U;
 }
 
+// ---- the feedback guard
+// The Mazda angle EPS's feedback (0x6B2, opendbc safety mazda_angle.h MAZDA_ANGLE_FB) is the lowest-priority frame on
+// the slot's bus. The EPS sends it every 12 ms from one mailbox and drops a new one while the last is still there, and
+// the panda refuses a steering frame once the last 0x6B2 it has is 36 ms old. A hold keeps it off the bus with every
+// frame above the sender's, and what queued behind the hold goes first after it, so a 0x6B2 caught by a hold waits
+// out the hold and that backlog. Owner's car, drives 000001fe and 00000200: every 10 s with holds running lost 0x6B2s
+// (a quarter of them under 4.5 ms holds every cycle, the counter continuous: each one dropped because the one before
+// was still waiting), none without, and the feedback went 40-50 ms without a frame, which ends steering.
+// So a hold that would still run RACE_GUARD_HOLD_END_US after the last 0x6B2 is left out: the next one then has the
+// bus well inside the steering gate. A hold that starts before the next 0x6B2 is due ends within 17 ms of the last
+// and always runs; one that finds a 0x6B2 still waiting behind the last hold's backlog may not. The sender's frame of
+// that cycle goes unheld: the receiver reads it as a repeat of ours and keeps our last frame for that one read, never
+// the sender's value (our frame still goes out after it; decoded for the PX2G PCM). Never two at-risk cycles in a
+// row: a hold after one left out runs whatever the feedback's age.
+// The measurement's holds (race_cal.h) are its own and always run. Nothing changes for a car without the frame, nor
+// while the EPS sends none (not steering): the guard needs one within the last RACE_GUARD_LIVE_US.
+#define RACE_GUARD_ADDR 0x6B2U
+#define RACE_GUARD_HOLD_END_US 20000  // a hold must end within this of the last feedback frame
+#define RACE_GUARD_LIVE_US 40000      // older than the steering gate: the feedback has stopped, the guard is off
+#define RACE_GUARD_LATE_US 24000      // a feedback frame this long after the one before is late (two periods)
+#define RACE_GUARD_STREAM_US 100000   // a longer gap is the stream stopping, not a gap in it
+static bool race_guard_seen = false;     // a feedback frame has come under this mode
+static uint32_t race_guard_last = 0U;    // the last one's end on the bus
+static bool race_guard_skipped = false;  // the last at-risk cycle went unheld
+
+static void race_guard_reset(void) {
+  race_guard_seen = false;
+  race_guard_last = 0U;
+  race_guard_skipped = false;
+}
+
+// A feedback frame (now: its end).
+static void race_guard_rx(uint32_t now) {
+  if (race_guard_seen) {
+    int32_t gap = race_diff(now, race_guard_last);
+    if ((gap > 0) && (gap < (int32_t)RACE_GUARD_STREAM_US)) {
+      if (gap > (int32_t)RACE_GUARD_LATE_US) {
+        race_telemetry.guard_late = race_count16(race_telemetry.guard_late);
+      }
+      race_telemetry.guard_gap_max = (uint16_t)MAX((uint32_t)gap, (uint32_t)race_telemetry.guard_gap_max);
+    }
+  }
+  race_guard_last = now;
+  race_guard_seen = true;
+}
+
+// Whether the hold starting now would keep the feedback off the bus too long: it ends past RACE_GUARD_HOLD_END_US
+// after the last feedback frame, while that frame is recent enough that the EPS is still sending.
+static bool race_guard_blocks(uint32_t now) {
+  bool live = race_guard_seen && (race_diff(now, race_guard_last) < (int32_t)RACE_GUARD_LIVE_US);
+  return live && !race_cal_active && (race_diff(race_hold_until, race_guard_last) >= (int32_t)RACE_GUARD_HOLD_END_US);
+}
+
 // The hold timer: a hold frame in each hold buffer, so the rest are pending while one is on the bus
 // and the interrupt that queues it again may run that many frames late. race_tx_done queues each again until race_hold_until.
+// Left out instead when the feedback guard says so (above).
 void race_timer_hold(void) {
   const RaceSlot *slot = race_cur_slot;
   if (race_hold_armed && (slot != NULL) && (slot->period_us != 0U)) {
-    CANPacket_t h;
-    race_hold_frame(slot, &h);
-    race_hold_sent = true;
-    race_hold_t0 = microsecond_timer_get();
-    race_hold_queued = 0U;
-    for (uint8_t i = 0U; i < RACE_HOLD_FRAMES; i++) {
-      if (race_hw_send(slot->bus, RACE_BUF_HOLD + i, &h, false)) {
-        race_hold_queued += 1U;
-      }
+    uint32_t now = microsecond_timer_get();
+    bool skip = race_guard_blocks(now);
+    if (skip && race_guard_skipped) {
+      skip = false;  // the at-risk cycle before went unheld: never two in a row
+      race_telemetry.guard_kept = race_count16(race_telemetry.guard_kept);
     }
-    race_telemetry.holds += 1U;
-    race_telemetry.hold_frames += race_hold_queued;
-    race_telemetry.hold_t0 = race_hold_t0;
+    race_guard_skipped = skip;
+    if (skip) {
+      race_telemetry.guard_skips = race_count16(race_telemetry.guard_skips);
+    } else {
+      CANPacket_t h;
+      race_hold_frame(slot, &h);
+      race_hold_sent = true;
+      race_hold_t0 = now;
+      race_hold_queued = 0U;
+      for (uint8_t i = 0U; i < RACE_HOLD_FRAMES; i++) {
+        if (race_hw_send(slot->bus, RACE_BUF_HOLD + i, &h, false)) {
+          race_hold_queued += 1U;
+        }
+      }
+      race_telemetry.holds += 1U;
+      race_telemetry.hold_frames += race_hold_queued;
+      race_telemetry.hold_t0 = race_hold_t0;
+    }
   }
   race_hold_armed = false;
 }
