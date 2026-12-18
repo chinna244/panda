@@ -21,8 +21,8 @@
 // Three answers. Timed: the read is on a free bus, this long after the beacon's start. Burst: it
 // is where our frame cannot be put, behind the beacon, so the beacon's burst covers it and the
 // hold stays the one that ends at the beacon. None: the echo followed ours wherever ours could be
-// put, so the receiver checks every frame as it arrives, or its read is in the one place ours
-// cannot go: the sender's own frame. cal_lo and cal_width say where that was, for the log: the
+// put, so a read is in the one place ours cannot go, the sender's own frame, or there is none (below).
+// cal_lo and cal_width say where that place was and the hold is aimed there (race_bus_hold.h); the
 // sender drifts against the receiver and starts each drive somewhere else, so another drive looks there.
 //
 // Our frame has the sender's ID, so the two must never start together: one sent late that is
@@ -32,6 +32,28 @@
 // behind the sender's frame, as in the race, it has to follow ours, and how often it is renewed sets
 // how long it must stand before it counts as still. An echo that follows nothing ends the measurement.
 // And the read is never taken on trust: two last placements, one either side, must agree with it.
+//
+// A fourth answer comes from two. A receiver with one read a period gives the same answer at every stop. One
+// that checks each frame it finds, every few ms, and drops the sender's as a repeat of ours (a Denso PCM, every
+// 5 ms: mazda_re reports/race_vs_pcm_PW8G.md) has no read: ours right behind the sender's frame always wins. Sent
+// late, though, ours loses once it shares a check with the sender's next frame, so the measurement finds the last
+// check before that frame, a place that moves as the sender drifts against the receiver (tester's PX2H-188K2-H,
+// 2026-12-17: 7.1 ms, burst, 7.2, burst, 17.2, 13.1 over two short drives, and no race lost). Two answers under
+// one mode that differ, each within a check's period before the sender's next frame, are Every
+// (race_bus_hold.h): no hold. A receiver openpilot says is one (the seed) stays one while its answers are there.
+//
+// A still echo has a second cause. A read just ahead of the sender's next frame falls behind that frame once
+// the sender has drifted, or jittered, that much earlier, and then finds the sender's frame wherever ours is
+// put. The bounds are a stretch of the period that starts at the sender's frame: an echo that follows ours
+// says the read is ahead of the sender's next frame, which ends them there, and a still echo with that frame
+// ending inside them is not taken at once (a read 0.3 ms ahead of the radar's frame, the radar 2 us a cycle
+// fast, came out at the end of the burst: sim, 2026-12-17). Ours goes behind the sender's frame first, to end
+// where the bounds did. The echo follows it and the read is not up there: the placement is made again and
+// counts. It does not, and the read is at the sender's frame, where the measurement starts over to find it.
+//
+// And a read the bus has the sender's frame end now ahead of and now behind cannot be placed this way at all:
+// each cycle answers for itself. It shows in placements whose echo both follows and stands still. Next to the
+// read that is ours ending about where it is; anywhere else it is that read, and an answer is not given.
 //
 // Every stop measures again, up to RACE_CAL_RUNS_MAX: the read in use stays until the next answer.
 // openpilot keeps the answer for the car's next drives (request 0xad, race_cal_seed), and
@@ -64,6 +86,8 @@
 #define RACE_CAL_STEPS_MAX 32U    // placements before a measurement gives up
 #define RACE_CAL_TRIES_MAX 3U     // measurements before the mode gives up
 #define RACE_CAL_QUIET_MAX 25U    // sender frames with none of ours before a measurement stops
+#define RACE_CAL_CHECK_US 6500    // an answer this close before the sender's next frame may be a check, not a read: 5 ms and the bounds
+#define RACE_CAL_APART_US 2500    // and two answers this far apart are not one read
 
 #define RACE_CAL_OUT_NONE 0U
 #define RACE_CAL_OUT_FRESH 1U   // the echo followed ours: the read is not between the sender's frame and ours
@@ -75,7 +99,10 @@
 #define RACE_CAL_VERIFY_HI 2U
 #define RACE_CAL_RHYTHM 3U        // first: ours right behind the sender's frame, as in the race,
 #define RACE_CAL_RHYTHM_HOLD 4U   // and with a hold, should the read be right there
+#define RACE_CAL_CONFIRM 5U       // within the search: ours at the top of the bounds, for a still echo in doubt
 #define RACE_CAL_HOLD_US 1000U    // the rhythm's hold: the sender's frame kept back this long
+#define RACE_CAL_DOUBT_US 60      // the sender's next frame ending this far inside the bounds leaves a still echo in doubt
+#define RACE_CAL_MIXED_US 400     // a placement that ended this far from the answer had no cause to answer both ways
 
 // Times are u: us after origin, a phase after the beacon's start. The read is at u in [lo, hi).
 typedef struct {
@@ -87,8 +114,9 @@ typedef struct {
   bool a_set;
   int32_t a_min;    // over the placement's cycles: the sender's frame's end,
   int32_t a_max;
-  int32_t c_min;    // and ours
+  int32_t c_min;    // and ours,
   int32_t c_max;
+  int32_t s_min;    // and the end of the sender's frame nearest the target
   uint32_t cycles;  // frames of ours done this placement
   uint32_t quiet;   // sender frames since the last one
   uint32_t fresh;   // echoes judged this placement, by kind
@@ -110,12 +138,35 @@ typedef struct {
   int32_t top;      // the lowest target our frame could not be put at: the bus is busy from there up
   uint32_t dur;     // the sender's frame, us on the bus
   bool ever_stale;
+  int32_t mix_min;  // where ours ended in the placements the echo answered both ways,
+  int32_t mix_max;
+  int32_t again;    // the placement to make again once its still echo is out of doubt,
+  bool sure;        // which it then is
 } RaceCal;
 static RaceCal race_cal;
+
+static bool race_cal_in_rhythm(void) {
+  return (race_cal.stage == RACE_CAL_RHYTHM) || (race_cal.stage == RACE_CAL_RHYTHM_HOLD);
+}
+
+// The echo followed ours: the sender's next frame, the earliest it ended, is past the read. (Ours below the
+// bounds says so of the read a period on, which is no bound here.)
+static void race_cal_followed(const RaceSlot *slot) {
+  if (race_cal.c_min >= race_cal.lo) {
+    race_cal.hi = MIN(race_cal.hi, race_cal.a_min + (int32_t)slot->period_us);
+  }
+}
 static uint8_t race_cal_state = RACE_CAL_NEEDED;
 static uint8_t race_cal_tries = 0U;
 static uint8_t race_cal_runs = 0U;   // measurements ended under this mode, with an answer or without
 static bool race_cal_guard = false;  // the fire timer is armed for the drop, not for a fire
+// The last answer under this mode.
+typedef struct {
+  uint32_t at;   // its place after the beacon's start,
+  bool timed;
+  bool near;     // and whether that was just ahead of the sender's next frame
+} RaceCalLast;
+static RaceCalLast race_cal_last;
 
 static int32_t race_cal_mod(int32_t x, int32_t per) {
   int32_t r = x % per;
@@ -137,6 +188,7 @@ static void race_cal_place(int32_t target) {
   race_cal.a_max = -0x7FFFFFFF;
   race_cal.c_min = 0x7FFFFFFF;
   race_cal.c_max = -0x7FFFFFFF;
+  race_cal.s_min = 0x7FFFFFFF;
   race_cal.cycles = 0U;
   race_cal.fresh = 0U;
   race_cal.stale = 0U;
@@ -192,15 +244,42 @@ static void race_cal_cut_short(void) {
   race_cal_leave(RACE_CAL_NEEDED, RACE_CAL_WHY_INTERRUPTED);
 }
 
-static void race_cal_finish(const RaceSlot *slot, uint8_t kind) {
+static void race_cal_give(const RaceSlot *slot, uint8_t kind) {
   int32_t per = (int32_t)slot->period_us;
   int32_t width = race_cal.hi - race_cal.lo;
   int32_t half = width / 2;
-  race_read_set(kind, (uint32_t)race_cal_mod((int32_t)race_cal.origin + race_cal.lo + half, per), (uint32_t)half, RACE_CAL_SRC_MEASURED);
+  uint32_t at = (uint32_t)race_cal_mod((int32_t)race_cal.origin + race_cal.lo + half, per);
+  uint8_t use = kind;
+  if (kind != RACE_READ_NONE) {
+    bool timed = (kind == RACE_READ_TIMED);
+    // how long before the sender's next frame the answer is
+    int32_t ahead = race_cal_mod(race_cal_phase(slot, race_track_next(&race_sender)) - (int32_t)at, per);
+    bool near = ahead <= RACE_CAL_CHECK_US;
+    int32_t apart = race_cal_mod((int32_t)at - (int32_t)race_cal_last.at, per);
+    apart = MIN(apart, per - apart);
+    // two burst answers are one read in the burst, wherever in it each was bounded
+    bool moved = (timed || race_cal_last.timed) && (apart > RACE_CAL_APART_US);  // near is not set before the first
+    if (near && !race_read_every_off && ((race_read_kind == RACE_READ_EVERY) || (moved && race_cal_last.near))) {
+      use = RACE_READ_EVERY;
+    }
+    race_cal_last.at = at;
+    race_cal_last.timed = timed;
+    race_cal_last.near = near;
+  }
+  race_read_set(use, at, (uint32_t)half, RACE_CAL_SRC_MEASURED);
   race_telemetry.cal_lo = (uint32_t)race_cal_mod((int32_t)race_cal.origin + race_cal.lo, per);
   race_telemetry.cal_width = (uint32_t)width;
   race_telemetry.cal_seen = race_cal.ever_stale ? 1U : 0U;
   race_cal_end(RACE_CAL_DONE, RACE_CAL_WHY_NONE);
+}
+
+// An answer. Not given if a placement well away from it answered both ways (none did where the echo never stood).
+static void race_cal_finish(const RaceSlot *slot, uint8_t kind) {
+  if ((race_cal.mix_min < (race_cal.lo - RACE_CAL_MIXED_US)) || (race_cal.mix_max > (race_cal.hi + RACE_CAL_MIXED_US))) {
+    race_cal_again(RACE_CAL_WHY_INCONSISTENT);
+  } else {
+    race_cal_give(slot, kind);
+  }
 }
 
 // 0xad: the read measured on an earlier drive, from openpilot. It places only the hold, from the first
@@ -210,9 +289,9 @@ void race_cal_seed(uint32_t phase_us, uint8_t kind, uint32_t half_us) {
   mpu_safety_open();
   const RaceSlot *slot = safety_race_slot();
   mpu_safety_close();
-  if ((slot != NULL) && (slot->echo_addr != 0U) && !slot->probe && (kind <= RACE_READ_NONE) && (phase_us < slot->period_us)) {
+  if ((slot != NULL) && (slot->echo_addr != 0U) && !slot->probe && (kind <= RACE_READ_EVERY) && (phase_us < slot->period_us)) {
     ENTER_CRITICAL();
-    race_read_set(kind, phase_us, MIN(half_us, (uint32_t)RACE_CAL_COARSE_US / 2U), RACE_CAL_SRC_SEED);
+    race_read_set(kind, phase_us, MIN(half_us, (uint32_t)((kind == RACE_READ_NONE) ? RACE_CAL_NEAR_US : RACE_CAL_COARSE_US) / 2U), RACE_CAL_SRC_SEED);
     race_telemetry.cal_width = 2U * race_read_half;
     EXIT_CRITICAL();
   }
@@ -226,6 +305,7 @@ static void race_cal_reset(void) {
   race_cal_active = false;
   race_cal_hold_us = 0U;
   race_cal_guard = false;
+  (void)memset(&race_cal_last, 0, sizeof(race_cal_last));
 }
 
 static void race_cal_unresolved(const RaceSlot *slot);
@@ -256,8 +336,8 @@ static void race_cal_guard_fire(const RaceSlot *slot) {
         } else {
           race_cal.top = MIN(race_cal.top, race_cal.target);
           race_cal.drops = 0U;
-          if (race_cal.stage >= RACE_CAL_RHYTHM) {
-            race_cal_place(race_cal.target);  // right behind the sender's frame there is nowhere else: again
+          if (race_cal_in_rhythm() || (race_cal.stage == RACE_CAL_CONFIRM)) {
+            race_cal_place(race_cal.target);  // these have the one place to put ours: again
           } else if ((race_cal.stage != RACE_CAL_SEARCH) || ((race_cal.top - race_cal.lo) <= RACE_CAL_DONE_US)) {
             race_cal_unresolved(slot);
           } else {
@@ -275,6 +355,8 @@ static void race_cal_start(const RaceSlot *slot, uint32_t now) {
   race_cal.lo = 0;
   race_cal.hi = (int32_t)slot->period_us;
   race_cal.top = race_cal.hi;
+  race_cal.mix_min = 0x7FFFFFFF;
+  race_cal.mix_max = -0x7FFFFFFF;
   race_cal_state = RACE_CAL_SWEEP;
   race_cal_active = true;
   race_cal_hold_us = 0U;
@@ -323,7 +405,7 @@ static uint32_t race_cal_sender(const RaceSlot *slot, const CANPacket_t *stock, 
         // how long after this frame ours should end
         int32_t back = race_cal_mod(race_cal.target - race_cal_mod(race_cal_phase(slot, now) - (int32_t)race_cal.origin, per), per);
         int32_t wait = back - (int32_t)dur - RACE_CAL_QUEUE_US;
-        if (race_cal.stage >= RACE_CAL_RHYTHM) {
+        if (race_cal_in_rhythm()) {
           wait = 0;  // right behind the sender's frame, as in the race
         }
         race_cal.a = race_cal.target - back;
@@ -340,8 +422,11 @@ static uint32_t race_cal_sender(const RaceSlot *slot, const CANPacket_t *stock, 
 
 // Our frame left the bus.
 static void race_cal_done(uint32_t sender_end, uint32_t ours_end) {
-  if ((race_cal_state == RACE_CAL_SWEEP) && race_cal.a_set) {
+  if ((race_cal_state == RACE_CAL_SWEEP) && race_cal.a_set && (race_cur_slot != NULL)) {
+    int32_t per = (int32_t)race_cur_slot->period_us;
     int32_t c = race_cal.a + race_diff(ours_end, sender_end);
+    int32_t near = ((race_cal.target - race_cal.a) < (per / 2)) ? race_cal.a : (race_cal.a + per);
+    race_cal.s_min = MIN(race_cal.s_min, near);
     race_cal.a_set = false;
     race_cal.a_min = MIN(race_cal.a_min, race_cal.a);
     race_cal.a_max = MAX(race_cal.a_max, race_cal.a);
@@ -401,8 +486,33 @@ static void race_cal_judge(const RaceSlot *slot) {
     } else {
       race_cal_place(race_cal.target);
     }
+  } else if (race_cal.stage == RACE_CAL_CONFIRM) {
+    if (out == RACE_CAL_OUT_FRESH) {
+      // the read is not behind the sender's next frame, which is the one ours was just put behind: the still
+      // echo was a read between the sender's frame and ours
+      race_cal.hi = MIN(race_cal.hi, race_cal.s_min);
+      race_cal.sure = true;
+      race_cal.stage = RACE_CAL_SEARCH;
+      race_cal_place(race_cal.again);
+    } else {
+      race_cal_again(RACE_CAL_WHY_INCONSISTENT);  // it is at the sender's frame: from the start, where the rhythm looks there
+    }
+  } else if ((race_cal.stage == RACE_CAL_SEARCH) && (out != RACE_CAL_OUT_FRESH) && !race_cal.sure &&
+             ((race_cal.a_max + (int32_t)slot->period_us + RACE_CAL_DOUBT_US) < race_cal.hi)) {
+    // a read from the sender's next frame's end up finds that frame wherever ours is: not this placement's to say
+    race_cal.again = race_cal.target;
+    race_cal.stage = RACE_CAL_CONFIRM;
+    race_cal_place(race_cal.hi);
   } else if (race_cal.stage == RACE_CAL_SEARCH) {
     bool bounded = true;
+    race_cal.sure = false;
+    if ((out == RACE_CAL_OUT_MIXED) && (race_cal.c_max >= race_cal.c_min)) {
+      race_cal.mix_min = MIN(race_cal.mix_min, race_cal.c_min);
+      race_cal.mix_max = MAX(race_cal.mix_max, race_cal.c_max);
+    }
+    if (out == RACE_CAL_OUT_FRESH) {
+      race_cal_followed(slot);
+    }
     if (out != RACE_CAL_OUT_FRESH) {
       race_cal.ever_stale = true;
       race_cal.lo = MAX(race_cal.lo, race_cal.a_min);
@@ -461,11 +571,12 @@ static void race_cal_judge(const RaceSlot *slot) {
 // The rhythm's frames are in. The echo followed ours: how often it is renewed says how long it must
 // stand before it counts as still, and the search starts. It did not: once more with the hold, for
 // a read right behind the sender's frame, and then it does not follow at all.
-static void race_cal_rhythm(void) {
+static void race_cal_rhythm(const RaceSlot *slot) {
   if (race_cal.moves >= RACE_CAL_RHYTHM_MOVES) {
     uint32_t renew = (race_cal.frames + race_cal.moves - 1U) / race_cal.moves;  // frames from one move to the next, rounded up
     race_cal.still_max = MAX(2U * renew, RACE_CAL_STILL_MIN);
     race_telemetry.cal_renew = (uint8_t)MIN(renew, 0xFFU);
+    race_cal_followed(slot);
     race_cal.stage = RACE_CAL_SEARCH;
     race_cal_hold_us = 0U;
     race_cal_place(race_cal.hi / 2);
@@ -497,7 +608,7 @@ static void race_cal_echo(const RaceSlot *slot, const CANPacket_t *echo) {
       }
     }
     bool known = race_cal.echo_known;
-    bool rhythm = race_cal.stage >= RACE_CAL_RHYTHM;
+    bool rhythm = race_cal_in_rhythm();
     race_cal.echo_prev = value;
     race_cal.echo_known = true;
     if (rhythm) {
@@ -507,7 +618,7 @@ static void race_cal_echo(const RaceSlot *slot, const CANPacket_t *echo) {
           race_cal.moves += 1U;
         }
         if (race_cal.frames >= RACE_CAL_RHYTHM_N) {
-          race_cal_rhythm();
+          race_cal_rhythm(slot);
         }
       }
     } else if (known && answer && (race_cal.cycles > 0U)) {

@@ -53,6 +53,7 @@ static bool race_op_stale = false;
 static CANPacket_t race_fire_stock;           // the sender's frame a delayed fire builds from
 static bool race_fire_pending = false;
 static bool race_live = false;                // the last fire built a frame
+static bool race_fire_cal = false;            // the measurement placed this cycle's frame: its gap is not the race's
 
 // ---- racing
 
@@ -129,7 +130,7 @@ void race_tx_done(uint8_t buf, uint32_t now) {
   if (buf == RACE_BUF_FRAME) {
     race_telemetry.ours_end = now;
     race_telemetry.gap_us = now - race_telemetry.sender_end;
-    if (race_live && !race_cal_active && (race_telemetry.gap_us < 0xFFFFU) && (race_telemetry.gap_us > race_telemetry.gap_max)) {
+    if (race_live && !race_fire_cal && (race_telemetry.gap_us < 0xFFFFU) && (race_telemetry.gap_us > race_telemetry.gap_max)) {
       race_telemetry.gap_max = (uint16_t)race_telemetry.gap_us;
     }
     if (race_cur_slot != NULL) {
@@ -152,6 +153,7 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
   bool delayed = race_hold_stop(slot, now, now - dur, dur);
   bool fire = true;
   uint32_t delay_us = race_cal_sender(slot, rx, now, dur, &fire);
+  race_fire_cal = race_cal_active;  // as placed: a late one may fire, and be done, after the measurement has ended
   if (!fire) {
     // one the receiver ignores, with nothing to measure: left alone
     race_fire_pending = false;
@@ -190,6 +192,7 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
 // set_safety_mode: back to power-up, so nothing learned or held under the old mode carries over
 // (the calibration tool sets its overrides after the mode).
 void race_reset(void) {
+  race_fire_cal = false;
   ENTER_CRITICAL();
   race_probe.active = false;
   race_probe.skip = 0U;

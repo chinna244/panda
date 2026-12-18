@@ -21,18 +21,30 @@ static uint32_t race_sender_dur = 0U;   // the sender's last frame, us on the bu
 // Where the receiver reads (race_cal.h measures it, race_read.h finds it from a lost race, openpilot
 // hands back what was measured on an earlier drive). In the beacon's burst, or not known: the hold
 // ends when the beacon is seen. Timed: race_read_phase after the beacon's start, on a free bus, and
-// the hold runs by the clock to just past it. None: the receiver checks each frame as it arrives
-// and needs no hold; it gets the burst's, which only moves the sender's frame.
+// the hold runs by the clock to just past it. None: no read was found where ours can be put; with
+// the place the measurement could not look at it is held for there (below), without one as for the burst.
 #define RACE_READ_BURST 0U
 #define RACE_READ_TIMED 1U
 #define RACE_READ_NONE 2U
+// Every: the receiver has no read of its own to hold for. It checks each frame as it finds it and drops the
+// sender's as a repeat of ours (a Denso PCM, every 5 ms), so ours right behind the sender's frame wins wherever
+// that falls, and no hold is armed. race_cal.h says how that is told from a read; race_read.h takes it back.
+#define RACE_READ_EVERY 3U
 static uint8_t race_read_kind = RACE_READ_BURST;
 static uint32_t race_read_phase = 0U;
 static uint32_t race_read_half = 0U;  // and how far either side of that it may be: the hold is that much longer
 
+// None comes with the one place the measurement could not look, the sender's own frame as it was then: a read
+// there is the only read such a receiver can have, and the sender's frame lands either side of it as the bus has
+// it jitter (sim, 2026-12-17: with no hold one radar frame in ten was taken). So that place is held for like a
+// timed read's, which costs holds only while the sender's frame is near it.
+static bool race_read_timed(void) {
+  return (race_read_kind == RACE_READ_TIMED) || ((race_read_kind == RACE_READ_NONE) && (race_read_half != 0U));
+}
+
 // The read in use, and who placed it (RACE_CAL_SRC_*): what the hold runs on is what the telemetry says.
 static void race_read_set(uint8_t kind, uint32_t phase_us, uint32_t half_us, uint8_t source) {
-  bool timed = kind == RACE_READ_TIMED;
+  bool timed = (kind == RACE_READ_TIMED) || (kind == RACE_READ_NONE);
   race_read_kind = kind;
   race_read_phase = timed ? phase_us : 0U;
   race_read_half = timed ? half_us : 0U;
@@ -135,7 +147,7 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   uint32_t beacon = 0U;
   race_hold_armed = false;
   race_hold_errors(slot);
-  bool to_beacon = (race_read_kind != RACE_READ_TIMED);
+  bool to_beacon = !race_read_timed();
   uint32_t half = to_beacon ? 0U : race_read_half;
   uint32_t over = to_beacon ? RACE_HOLD_OVER_US : (RACE_READ_OVER_US + half);
   bool locked = race_track_locked(&race_sender) && race_track_locked(&race_beacon);
@@ -155,6 +167,9 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
       start = (beacon + over) - (uint32_t)longest;
       race_telemetry.hold_cut = race_count16(race_telemetry.hold_cut);
     }
+  }
+  if (race_read_kind == RACE_READ_EVERY) {
+    due = false;
   }
   if (race_cal_active) {
     due = locked && (race_cal_hold_us != 0U);

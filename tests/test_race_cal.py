@@ -6,9 +6,10 @@ See the LICENSE.md file in the root directory for more details.
 
 Measuring the receiver's read before the race is used (board/drivers/race_cal.h) on the Mazda slot, through
 libpanda. The bus here runs in continuous time: the radar's CRZ_INFO and the PCM's 0xFD with its burst every
-20 ms, a PCM that reads the newest CRZ_INFO at a set time against its own tick (or checks every frame, as a
-Denso does) and reports what it took in CRZ_EVENTS a few cycles later, the panda's hold frames, and our frame
-whenever the panda queues it. The lowest ID pending goes next.
+20 ms, a PCM that reads the newest CRZ_INFO at a set time against its own tick (a Mitsubishi), or checks the
+newest one every 5 ms and drops a repeat of the last counter it saw (a Denso), and reports what it took in
+CRZ_EVENTS a few cycles later, the panda's hold frames, and our frame whenever the panda queues it. The lowest
+ID pending goes next.
 """
 import ctypes
 import glob
@@ -30,7 +31,8 @@ GAP_US = 6       # between frames
 ECHO_AT = 7000   # CRZ_EVENTS, after the PCM's tick
 ECHO_EVERY = 50000  # and how often a PX2G renews the accel in it (owner's car, 2026-12-17): every 2nd or 3rd frame
 IDLE_RAW = 4095  # the radar's accel with its cruise off
-READ_BURST, READ_TIMED, READ_NONE = 0, 1, 2
+READ_BURST, READ_TIMED, READ_NONE, READ_EVERY = 0, 1, 2, 3
+CHECK_US = 5000  # a Denso PCM unpacks CRZ_INFO this often (PW8G and PX2H firmware)
 NEEDED, SWEEP, DONE, FAILED = 1, 2, 3, 4
 MEASURED, SEED, ECHO = 1, 2, 3
 
@@ -45,12 +47,14 @@ def wave(n):
 
 class Car:
   """The bus, the radar, the PCM and openpilot's requests. read: the PCM's read, us after its tick (None: it
-  checks every frame as it arrives). Counts the reads that found the radar's frame while openpilot commands
-  (stale), and frames of ours pending as the radar's next came due (meets: two senders of one ID)."""
+  checks every frame as it arrives). check_us: it reads that often, from `read` on, and takes the newest frame
+  unless its counter repeats the last one it saw there. Counts the reads that took the radar's frame while
+  openpilot commands (stale), and frames of ours pending as the radar's next came due (meets: two senders of one ID)."""
 
   def __init__(self, test, radar_phase, beacon_phase, read=1000, radar_per=PERIOD, beacon_per=PERIOD, op_per=PERIOD,
-               echo_lag=3, burst_us=BURST_US, echo=True, train_us=0, echo_every=ECHO_EVERY, radar_jitter=0, seed=0):
+               echo_lag=3, burst_us=BURST_US, echo=True, train_us=0, echo_every=ECHO_EVERY, radar_jitter=0, seed=0, check_us=0):
     self.test = test
+    self.check_us, self.new, self.seen_ctr = check_us, None, None
     self.read_us, self.echo_lag, self.burst_us, self.echo, self.train_us = read, echo_lag, burst_us, echo, train_us
     self.radar_per, self.beacon_per, self.op_per = radar_per, beacon_per, op_per
     self.now = RADAR - 6000
@@ -103,6 +107,9 @@ class Car:
   def pcm_rx(self, dat, ours):
     ctr = dat[6] & 0xF
     raw = ((dat[2] & 0x3) << 11) | (dat[3] << 3) | (dat[4] >> 5)
+    if self.check_us:
+      self.new = (ctr, raw, ours)  # one buffer: a frame not yet checked is overwritten
+      return
     repeat, self.last_ctr = ctr == self.last_ctr, ctr
     if self.read_us is None:
       if not repeat:
@@ -111,6 +118,14 @@ class Car:
       self.buf = (raw, repeat, ours)
 
   def pcm_read(self):
+    if self.check_us:
+      if self.new is not None:
+        (ctr, raw, ours), self.new = self.new, None
+        repeat, self.seen_ctr = ctr == self.seen_ctr, ctr
+        if not repeat:
+          self.taken = raw
+          self.stale += self.driving and not ours
+      return
     if self.read_us is None or self.buf is None:
       return
     raw, repeat, ours = self.buf
@@ -206,7 +221,7 @@ class Car:
         self.radar_late = late
       elif what == "read":
         self.pcm_read()
-        self.read_due += self.beacon_per
+        self.read_due += self.beacon_per * self.check_us // PERIOD if self.check_us else self.beacon_per
       elif what == "op":
         if self.asking:
           raw = ramp(self.op_n) if self.driving else wave(self.op_n)
@@ -234,6 +249,19 @@ class Car:
   def drive(self, on=True):
     self.driving = on
     lib.race_test_set_state(on, on)
+
+  def unasked(self, cycles=150):
+    """Frames openpilot does not ask for a measurement on."""
+    self.asking = False
+    self.run(cycles)
+    self.asking = True
+
+  def drift(self, us):
+    """A drive later: the radar's frame this much further on against the PCM, and the panda locked to it again."""
+    self.drive()
+    self.radar_due += us
+    self.run(120)
+    self.drive(False)
 
 
 def configure():
@@ -415,6 +443,32 @@ class TestRaceCal(unittest.TestCase):
         self.assertTrue(0 <= sdiff(read % PERIOD, tel.cal_lo) % PERIOD <= tel.cal_width)
         self.assertLess(tel.cal_width, 900)
 
+  def test_the_place_none_could_not_look_at_is_held_for(self):
+    # the read inside the radar's own frame, and the bus has that frame end now ahead of it and now behind it:
+    # held for the burst alone, one radar frame in ten was taken
+    read = -8930
+    for seed in range(3):
+      with self.subTest(seed=seed):
+        configure()
+        car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 200 - read, read=read, radar_jitter=600, seed=seed)
+        self.measure(car, cycles=3000)
+        self.assertEqual((DONE, READ_NONE), (tel.cal_state, tel.read))
+        self.assertLess(abs(sdiff(tel.read_phase, read % PERIOD)), 500)
+        holds = tel.holds
+        self.assertEqual(0, self.race(car, cycles=3000))
+        self.assertGreater(tel.holds - holds, 1000)
+    # handed over at the next start, it is held for from the first raced frame
+    configure()
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 200 - read, read=read, radar_jitter=600)
+    lib.race_cal_seed(read % PERIOD, READ_NONE, 400)
+    self.assertEqual((SEED, READ_NONE, read % PERIOD), (tel.cal_source, tel.read, tel.read_phase))
+    car.unasked()
+    self.assertEqual(0, self.race(car, cycles=3000))
+    # and a None with no place (an older record) is the burst's hold, as it was
+    configure()
+    lib.race_cal_seed(0, READ_NONE, 0)
+    self.assertEqual((READ_NONE, 0), (tel.read, tel.read_phase))
+
   def test_a_read_inside_the_burst_stays_the_beacons(self):
     # q = 19: the read is 1 ms after 0xFD is due, behind the burst, where our frame cannot be put
     for ahead in (300, 2500, 9000, 17000, 19500):
@@ -433,6 +487,141 @@ class TestRaceCal(unittest.TestCase):
         # with the radar's frame right behind the burst the one place left is the burst's: the same hold either way
         self.assertEqual((DONE, MEASURED, READ_BURST if ahead == 19500 else READ_NONE, 0),
                          (tel.cal_state, tel.cal_source, tel.read, tel.cal_seen))
+
+  def denso(self, ahead, **kw):
+    """A Denso PCM, its checks from 2.15 ms after 0xFD (where the tester's PX2H put them), the radar's frame
+    starting `ahead` after 0xFD."""
+    return Car(self, radar_phase=RADAR, beacon_phase=RADAR - ahead, read=2150, check_us=CHECK_US, **kw)
+
+  def test_a_denso_answers_with_its_last_check_before_the_radars_next_frame(self):
+    # it has no read: ours right behind the radar's frame wins everywhere. Sent late, ours is overwritten once it
+    # shares a check with the radar's next frame, so the answer is that check and moves with the radar
+    # (tester's PX2H-188K2-H, 2026-12-17: 7.1 ms, burst, 7.2, burst, 17.2, 13.1 over two drives)
+    for ahead, check in ((3500, 2150), (8500, 7150), (13500, 12150), (18500, 17150), (2500, None)):
+      with self.subTest(ahead=ahead):
+        configure()
+        car = self.denso(ahead)
+        self.measure(car)
+        if check is None:
+          self.assertEqual((DONE, MEASURED, READ_BURST), (tel.cal_state, tel.cal_source, tel.read))
+        else:
+          self.assert_timed(check, within=150)
+        self.assertEqual(0, self.race(car))
+
+  def test_answers_that_move_with_the_radar_are_no_read(self):
+    # the second stop's answer is another check: nothing is held for after that, and nothing is lost
+    for first, drift in ((8500, 6000), (2500, 7000), (13500, 12000)):
+      with self.subTest(first=first, drift=drift):
+        configure()
+        car = self.denso(first, radar_per=PERIOD - 2, radar_jitter=400, seed=first)
+        self.measure(car)
+        self.assertIn(tel.read, (READ_TIMED, READ_BURST))
+        car.drift(drift)
+        self.measure(car)
+        self.assertEqual((DONE, MEASURED, READ_EVERY, 0), (tel.cal_state, tel.cal_source, tel.read, tel.read_phase))
+        holds = tel.holds
+        stale = self.race(car, cycles=11000)  # over a full turn of the radar against the PCM
+        self.assertEqual((0, 0, 0, 0), (stale, tel.holds - holds, tel.echo_stale, tel.read_moves))
+        # and a later stop's answer, another check again, leaves it so
+        car.drive(False)
+        self.measure(car)
+        self.assertEqual(READ_EVERY, tel.read)
+
+  def test_one_read_is_never_taken_for_none(self):
+    # a PCM with one read gives the same answer wherever the radar's frame is, stop after stop
+    for read, kind in ((1000, READ_BURST), (-3930, READ_TIMED), (-8930, READ_TIMED), (-13930, READ_TIMED)):
+      for seed in range(2):
+        with self.subTest(read=read, seed=seed):
+          configure()
+          car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 9000, read=read, radar_jitter=800, seed=seed)
+          got = []
+          for _ in range(6):
+            self.measure(car)
+            got.append(tel.read if tel.cal_state == DONE else None)
+            car.drift(3300)
+          # but where the read is in the radar's own frame, which cannot be looked at: no answer, or None
+          self.assertTrue(set(got) <= {kind, READ_NONE, None} and got.count(kind) >= 4, got)
+
+  def test_a_pcm_known_to_check_every_frame_is_not_held_for(self):
+    # openpilot hands it over (the PCM's part, or an earlier drive): no hold from the first raced frame, and the
+    # stop's answer, a check, does not bring one back
+    car = self.denso(7500)
+    lib.race_cal_seed(0, READ_EVERY, 0)
+    self.assertEqual((SEED, READ_EVERY), (tel.cal_source, tel.read))
+    self.measure(car)
+    self.assertEqual((DONE, MEASURED, READ_EVERY), (tel.cal_state, tel.cal_source, tel.read))
+    self.assertEqual(0, self.race(car))
+    self.assertEqual(0, tel.holds)
+
+  def test_a_pcm_wrongly_said_to_check_every_frame_gets_its_read_back(self):
+    read = -3930
+    # measured: a read the radar's next frame is nowhere near is a read
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100 - read, read=read)
+    lib.race_cal_seed(0, READ_EVERY, 0)
+    self.measure(car)
+    self.assert_timed(read, within=250)
+    self.assertEqual(0, self.race(car))
+    # never measured: the race is lost, and the echo's backstop places the read
+    configure()
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100 - read, read=read)
+    lib.race_cal_seed(0, READ_EVERY, 0)
+    car.unasked()
+    car.drive()
+    car.run(400)
+    self.assertEqual((READ_TIMED, ECHO, 1), (tel.read, tel.cal_source, tel.read_moves))
+    self.assertLess(abs(sdiff(tel.read_phase, read % PERIOD)), 300)
+    car.stale = 0
+    car.run(300)
+    self.assertEqual(0, car.stale)
+    # and no later answer makes it Every again under this mode
+    car.drive(False)
+    self.measure(car)
+    self.assertEqual(READ_TIMED, tel.read)
+
+  def test_a_measurements_late_frames_are_not_the_races_gap(self):
+    # the last frame placed late is done after the measurement ends (tester's PX2H: an 18 ms gap, nothing raced)
+    for make in (lambda: self.denso(8500), lambda: Car(self, radar_phase=RADAR, beacon_phase=RADAR + 9000, read=-3930)):
+      configure()
+      car = make()
+      self.measure(car)
+      car.run(20)
+      self.assertEqual(0, tel.gap_max)
+      # nor at the later stops, where the last placement's frame fires after the answer is in
+      for _ in range(3):
+        self.race(car, cycles=1500)
+        car.drive(False)
+        self.measure(car)
+        car.run(20)
+        self.assertTrue(0 < tel.gap_max < 1000, tel.gap_max)
+
+  def near_the_radars_frame(self, jitter, per):
+    """A read from 0.9 ms ahead of the radar's frame to 1.4 ms behind its start: (right, no answer, wrong)."""
+    read, got = -8930, [0, 0, 0]
+    for x in range(-900, 1500, 100):
+      for seed in range(2 if jitter else 1):  # the seed is the jitter's
+        configure()
+        car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + x - read, read=read, radar_per=per, radar_jitter=jitter, seed=seed)
+        self.measure(car, cycles=3000)
+        off = abs(sdiff(tel.read_phase, read % PERIOD))
+        answered = tel.cal_state == DONE and tel.read in (READ_TIMED, READ_BURST)
+        got[0 if answered and tel.read == READ_TIMED and off <= 600 else 2 if answered else 1] += 1
+    return got
+
+  def test_a_read_the_radars_frame_drifts_across_is_not_placed_elsewhere(self):
+    # the radar 2 us a cycle fast or slow, or neither: a read just ahead of its frame is behind it before the
+    # measurement is over, and the echo then stands still wherever ours is put. That came out as a read at the
+    # end of the burst, 9 ms off (1 of these with the radar fast)
+    for per in (PERIOD - 2, PERIOD, PERIOD + 2):
+      with self.subTest(per=per):
+        right, _, wrong = self.near_the_radars_frame(0, per)
+        self.assertEqual(0, wrong)
+        self.assertGreater(right, 5)
+
+  def test_a_read_inside_the_radars_jitter_is_rarely_placed_elsewhere(self):
+    # the bus has the radar's frame end now ahead of the read and now behind it: no placement of ours can find
+    # it. More of these now end without an answer: 3 of the 144 give a wrong one, where 9 did
+    wrong = sum(self.near_the_radars_frame(600, per)[2] for per in (PERIOD - 2, PERIOD, PERIOD + 2))
+    self.assertLessEqual(wrong, 3)
 
   def test_the_radar_drifting_does_not_move_the_answer(self):
     # 5 us a cycle, three times what the cars drift: the read is placed in the PCM's time
@@ -514,9 +703,7 @@ class TestRaceCal(unittest.TestCase):
     # the same car with nothing measured (openpilot never asked): the backstop finds the read from the lost race
     read = -3930
     car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100 - read, read=read)
-    car.asking = False
-    car.run(150)
-    car.asking = True
+    car.unasked()
     car.drive()
     car.run(400)
     self.assertGreater(car.stale, 5)
@@ -559,9 +746,7 @@ class TestRaceCal(unittest.TestCase):
     read = -3930
     car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100 - read, read=read)
     lib.race_cal_seed(-8930 % PERIOD, READ_TIMED, 0)
-    car.asking = False
-    car.run(150)
-    car.asking = True
+    car.unasked()
     car.drive()
     car.run(400)
     self.assertEqual((READ_TIMED, ECHO, 1), (tel.read, tel.cal_source, tel.read_moves))
@@ -592,7 +777,7 @@ class TestRaceCal(unittest.TestCase):
 
   def test_a_seed_is_refused_out_of_range_or_without_the_race(self):
     lib.race_cal_seed(PERIOD, READ_TIMED, 0)
-    lib.race_cal_seed(100, 3, 0)
+    lib.race_cal_seed(100, 4, 0)
     self.assertEqual((0, READ_BURST), (tel.cal_source, tel.read))
     self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, 0))
     lib.race_test_reset()
