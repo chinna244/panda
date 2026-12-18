@@ -58,9 +58,6 @@ HELD_BACK_MAX: dict[tuple[str, str, str], int] = {
   ("PW67-188K2-E", "timed 6226", "0x21e"): 667,  # 606
   ("PX2G-188K2-H", "burst", "0x21f"): 46,  # 41
   ("PX2G-188K2-H", "burst", "0x21e"): 741,  # 674
-  ("PX2G-188K2-H", "timed 8896", "0x21e"): 176,  # 160
-  ("PX2G-188K2-H", "timed 9135", "0x21e"): 59,  # 54
-  ("PX2G-188K2-H", "timed 11051", "0x21e"): 9,  # 4
   ("PXM7-188K2-E", "burst", "0x21f"): 30,  # 25
   ("PXM7-188K2-E", "burst", "0x21e"): 1155,  # 1050
   ("PXM7-188K2-E", "timed 15784", "0x21e"): 879,  # 799
@@ -89,9 +86,14 @@ def load(path):
     return json.load(f)
 
 
+def measured(fx):
+  """The fixture's measurements, an answer that was not the read (NOT_THE_READ) as the read it was."""
+  return [dict(r, phase_us=NOT_THE_READ.get((fx["pcm"], r["phase_us"]), r["phase_us"])) for r in fx["reads"]]
+
+
 def reads_of(fx):
   """The burst's read, which every PCM starts from, and each timed read measured on it, close ones merged."""
-  timed = sorted(r["phase_us"] for r in fx["reads"] if r["kind"] == "timed")
+  timed = sorted(r["phase_us"] for r in measured(fx) if r["kind"] == "timed")
   merged: list[list[int]] = []
   for p in timed:
     if merged and p - merged[-1][0] <= READ_MERGE_US:
@@ -237,7 +239,6 @@ class TestRacePcms(unittest.TestCase):
     fx = load(path)
     test_race_cal.configure()
     every = 20000 if read["renew"] <= 1 else 50000 if read["renew"] <= 3 else read["renew"] * 20000
-    read = dict(read, phase_us=NOT_THE_READ.get((fx["pcm"], read["phase_us"]), read["phase_us"]))
     pcm_read = READ_US if read["kind"] == "burst" else (read["phase_us"] if read["phase_us"] < PERIOD // 2 else read["phase_us"] - PERIOD)
     beacon = RADAR + (PERIOD - read["radar_after_beacon_us"]) % PERIOD
     car = Car(self, radar_phase=RADAR, beacon_phase=beacon, read=pcm_read, echo_every=every,
@@ -268,7 +269,7 @@ for _path in FIXTURES:
     for _name in ("0x21f", "0x21e"):
       setattr(TestRacePcms, f"{_base}_holds_back_{_name}",
               lambda self, p=_path, k=_kind, ph=_phase, n=_name: self.check_held_back(p, k, ph, n))
-  for _r in (r for r in _fx["reads"] if r["kind"] in ("burst", "timed")):
+  for _r in (r for r in measured(_fx) if r["kind"] in ("burst", "timed")):
     _name = f"test_{_slug(_fx['pcm'])}_measures_{_r['kind']}_{_r['route'][:8]}_{round(_r['t_s'])}s"
     setattr(TestRacePcms, _name, lambda self, p=_path, r=_r: self.measure(p, r))
 

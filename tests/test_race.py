@@ -87,7 +87,9 @@ class Telemetry(ctypes.LittleEndianStructure):
              [(n, ctypes.c_uint16) for n in ("hold_slips", "sender_early", "sender_jitter", "gap_max", "hold_cut",
                                                      "hold_lead", "hold_span_max", "hold_far", "guard_skips", "guard_kept",
                                                      "guard_late", "guard_gap_max", "keep_waits", "keep_late", "keep_caught",
-                                                     "keep_yields")]
+                                                     "keep_yields")] + \
+             [("gap_free", ctypes.c_uint32), ("gap_1ms", ctypes.c_uint16), ("gap_2ms", ctypes.c_uint16), ("gap_over", ctypes.c_uint16),
+              ("cal_answer", ctypes.c_uint8), ("cal_pending", ctypes.c_uint8)]
 
 
 timer = ctypes.c_uint32.in_dll(lib, "timer")

@@ -134,9 +134,8 @@ static void race_fire(const RaceSlot *slot, const CANPacket_t *stock, uint32_t n
 void race_timer_fire(void) {
   if ((race_cur_slot != NULL) && race_fire_pending) {
     race_fire_pending = false;
-    if (race_fire_cal && !race_cal_active) {
-      // the measurement that placed it late has ended since: not sent, there is nothing left to learn from it
-    } else {
+    // one the measurement placed late is not sent once that has ended: there is nothing left to learn from it
+    if (!race_fire_cal || race_cal_active) {
       race_fire(race_cur_slot, &race_fire_stock, microsecond_timer_get());
       if (race_fire_cal) {
         race_cal_guard_arm();

@@ -93,7 +93,7 @@
 // carried forward) less this. Other ECUs' frames sit on its release for many cycles, and the prediction with them; the
 // cycle one of them is gone the sender's frame starts that much ahead of it (fleet, 12 cars: 0.9 ms at most, and the
 // tracker takes no more than 1 ms for the bus's doing).
-#define RACE_CAL_EARLY_US 1000
+#define RACE_CAL_EARLY_US RACE_SPREAD_MAX_US
 #define RACE_CAL_GUARD_AHEAD_US 50  // a guard due sooner than this is the drop, now: a compare value already past does not match
 // Where ours cannot be put: from RACE_CAL_EARLY_US and the tail before the sender's next frame can start, to this
 // long after that frame has ended, when ours behind it is done (the queue, our frame, a frame of the bus's between).
@@ -164,12 +164,11 @@ typedef struct {
   int32_t mix_max;
   int32_t again;    // the placement to make again once its still echo is out of doubt,
   bool sure;        // which it then is
-  // this placement's cycles: the earliest ours has had to be done by, the latest ours could be done behind the
-  // sender's next frame (between them it cannot be put), and the latest the sender's frame ended
+  // this placement's cycles: the earliest ours has had to be done by, and the latest the sender's frame ended.
+  // From the first to RACE_CAL_REACH_US behind the second, a period on, ours cannot be put
   int32_t limit;
-  int32_t reach;
   int32_t behind;
-  uint32_t limits;  // cycles those are from; 0: the placement before's still
+  bool limited;     // those are this placement's; not yet: the placement before's still
   bool lo_set;      // an echo that followed ours has moved the bounds' start
 } RaceCal;
 static RaceCal race_cal;
@@ -230,7 +229,7 @@ static void race_cal_place(int32_t target) {
   race_cal.frames = 0U;
   race_cal.moves = 0U;
   race_cal.flip = 0U;
-  race_cal.limits = 0U;
+  race_cal.limited = false;
   race_cal.steps += 1U;
   race_telemetry.cal_steps = (uint16_t)MIN(race_cal.steps, 0xFFFFU);
 }
@@ -307,17 +306,21 @@ static bool race_cal_same(bool placed_a, uint8_t kind_a, uint32_t at_a, bool pla
   return same;
 }
 
-// Whether the bounds [lo, lo + width), a phase after the beacon's start, hold one of the slot's reads or end near one.
-static bool race_cal_on_slot(const RaceSlot *slot, uint32_t lo, int32_t width) {
+// The slot's reads the bounds can hold, each taken to be within RACE_CAL_SLOT_US of where the slot has it: how many,
+// and the last one found (which, and where in the bounds' own time).
+static uint32_t race_cal_slots(const RaceSlot *slot, uint8_t *which, int32_t *at) {
   int32_t per = (int32_t)slot->period_us;
-  bool on = false;
+  uint32_t n = 0U;
   for (uint8_t k = 0U; (k < RACE_READS) && (slot->read_us[k] != 0U); k++) {
-    int32_t past = race_cal_mod((int32_t)slot->period_us - (int32_t)slot->read_us[k] - (int32_t)lo, per);  // the read after lo
-    if ((past <= (width + RACE_CAL_SLOT_US)) || (past >= (per - RACE_CAL_SLOT_US))) {
-      on = true;
+    int32_t from = race_cal.lo - RACE_CAL_SLOT_US;
+    int32_t u = from + race_cal_mod(per - (int32_t)slot->read_us[k] - (int32_t)race_cal.origin - from, per);  // the read at or after there
+    if (u <= (race_cal.hi + RACE_CAL_SLOT_US)) {
+      n += 1U;
+      *which = k;
+      *at = u;
     }
   }
-  return on;
+  return n;
 }
 
 // An answer: whether the hold follows it (the overview above).
@@ -339,17 +342,14 @@ static void race_cal_give(const RaceSlot *slot, uint8_t kind) {
                  race_cal_same(placed, kind, at, race_read_timed(), race_read_kind, race_read_phase, per);
   bool as_last = race_cal_last.known &&
                  race_cal_same(placed, kind, at, race_cal_last.kind != RACE_READ_BURST, race_cal_last.kind, race_cal_last.at, per);
-  uint8_t use = kind;
-  bool take;
-  if ((race_read_kind == RACE_READ_EVERY) && (!found || (ahead <= RACE_CAL_STAY_US))) {
-    use = RACE_READ_EVERY;  // still what a receiver that checks every frame answers
-    take = true;
-  } else if (near && moved && race_cal_last.near && !as_used && !race_read_every_off) {
-    use = RACE_READ_EVERY;  // two answers that moved with the sender, and neither the read in use
-    take = true;
-  } else {
-    take = (race_telemetry.cal_source == RACE_CAL_SRC_NONE) || as_used || as_last || (found && race_cal_on_slot(slot, lo, width));
-  }
+  // still what a receiver that checks every frame answers, or two answers that moved with the sender, neither the read in use
+  bool every = ((race_read_kind == RACE_READ_EVERY) && (!found || (ahead <= RACE_CAL_STAY_US))) ||
+               (near && moved && race_cal_last.near && !as_used && !race_read_every_off);
+  uint8_t which = 0U;
+  int32_t where = 0;
+  bool on_slot = found && (race_cal_slots(slot, &which, &where) != 0U);
+  uint8_t use = every ? RACE_READ_EVERY : kind;
+  bool take = every || (race_telemetry.cal_source == RACE_CAL_SRC_NONE) || as_used || as_last || on_slot;
   race_cal_last.known = true;
   race_cal_last.kind = kind;
   race_cal_last.at = at;
@@ -420,8 +420,7 @@ static void race_cal_guard_fire(const RaceSlot *slot);
 // Our frame was queued, by the measurement (race.h says so: it may have ended since).
 static void race_cal_guard_arm(void) {
   if (race_cur_slot != NULL) {
-    uint32_t at = race_track_next(&race_sender) - race_track_slack(&race_sender) - (uint32_t)RACE_CAL_EARLY_US -
-                  race_cal.dur - RACE_CAL_GUARD_US;
+    uint32_t at = race_track_earliest(&race_sender) - (uint32_t)RACE_CAL_EARLY_US - race_cal.dur - RACE_CAL_GUARD_US;
     race_cal_guard = true;
     if (race_diff(at, microsecond_timer_get()) < RACE_CAL_GUARD_AHEAD_US) {
       race_cal_guard_fire(race_cur_slot);
@@ -522,16 +521,18 @@ static uint32_t race_cal_sender(const RaceSlot *slot, const CANPacket_t *stock, 
         race_cal.dur = dur;
         // done before the sender's next frame can start: a period after this one was due (the tracker has not
         // seen this one yet), or after it started if that was sooner. One the bus kept back says nothing of the next
-        uint32_t due = race_track_next(&race_sender) - race_track_slack(&race_sender);
+        uint32_t due = race_track_earliest(&race_sender);
         uint32_t from = (race_diff(now - dur, due) < 0) ? (now - dur) : due;
         int32_t done_by = race_diff(from + slot->period_us, now) - RACE_CAL_EARLY_US - RACE_CAL_TAIL_US;
         wait = MIN(wait, done_by - (int32_t)dur - RACE_CAL_QUEUE_US);
         wait_us = (uint32_t)MAX(wait, 0);
-        bool first = (race_cal.limits == 0U);
-        race_cal.limit = first ? (race_cal.a + done_by) : MIN(race_cal.limit, race_cal.a + done_by);
-        race_cal.reach = first ? (race_cal.a + per + RACE_CAL_REACH_US) : MAX(race_cal.reach, race_cal.a + per + RACE_CAL_REACH_US);
-        race_cal.behind = first ? race_cal.a : MAX(race_cal.behind, race_cal.a);
-        race_cal.limits += 1U;
+        if (!race_cal.limited) {
+          race_cal.limit = 0x7FFFFFFF;
+          race_cal.behind = -0x7FFFFFFF;
+          race_cal.limited = true;
+        }
+        race_cal.limit = MIN(race_cal.limit, race_cal.a + done_by);
+        race_cal.behind = MAX(race_cal.behind, race_cal.a);
       }
     }
   }
@@ -555,23 +556,6 @@ static void race_cal_done(uint32_t sender_end, uint32_t ours_end) {
   }
 }
 
-// The slot's reads the bounds can hold, each taken to be within RACE_CAL_SLOT_US of where the slot has it: how many,
-// and the last one found (which, and where in the bounds' own time).
-static uint32_t race_cal_slots(const RaceSlot *slot, uint8_t *which, int32_t *at) {
-  int32_t per = (int32_t)slot->period_us;
-  uint32_t n = 0U;
-  for (uint8_t k = 0U; (k < RACE_READS) && (slot->read_us[k] != 0U); k++) {
-    int32_t from = race_cal.lo - RACE_CAL_SLOT_US;
-    int32_t u = from + race_cal_mod(per - (int32_t)slot->read_us[k] - (int32_t)race_cal.origin - from, per);  // the read at or after there
-    if (u <= (race_cal.hi + RACE_CAL_SLOT_US)) {
-      n += 1U;
-      *which = k;
-      *at = u;
-    }
-  }
-  return n;
-}
-
 // No placement can bound the read closer: what that says about it.
 //
 // Bounds that stop where ours cannot be put ahead of the sender's next frame say nothing of the stretch up to where
@@ -586,13 +570,12 @@ static uint32_t race_cal_slots(const RaceSlot *slot, uint8_t *which, int32_t *at
 // and with none, or with a receiver that has no read, the bounds are the place to hold for.
 static void race_cal_unresolved(const RaceSlot *slot) {
   int32_t per = (int32_t)slot->period_us;
-  bool known = (race_cal.limits != 0U) || (race_cal.steps > 1U);
+  int32_t reach = race_cal.behind + per + RACE_CAL_REACH_US;  // where ours can be put again, behind the sender's next frame
   // the bounds end where ours cannot be put, or start where it cannot be put behind the sender's frame
-  bool above = known && (race_cal.hi >= (race_cal.limit - RACE_CAL_MIXED_US)) && (race_cal.hi <= race_cal.reach) &&
-               ((race_cal.reach - race_cal.lo) < per);
-  bool at_sender = above || (known && (race_cal_mod(race_cal.lo - race_cal.behind + RACE_CAL_JITTER_US, per) <= (RACE_CAL_JITTER_US + RACE_CAL_REACH_US)));
+  bool above = (race_cal.hi >= (race_cal.limit - RACE_CAL_MIXED_US)) && (race_cal.hi <= reach) && ((reach - race_cal.lo) < per);
+  bool at_sender = above || (race_cal_mod(race_cal.lo - race_cal.behind + RACE_CAL_JITTER_US, per) <= (RACE_CAL_JITTER_US + RACE_CAL_REACH_US));
   if (above) {
-    race_cal.hi = race_cal.reach;
+    race_cal.hi = reach;
     // and from there into the beacon's burst is through it: ours cannot be put there either
     int32_t end = race_cal_mod((int32_t)race_cal.origin + race_cal.hi + RACE_CAL_BURST_LEAD_US, per) - RACE_CAL_BURST_LEAD_US;
     if (end < RACE_CAL_BURST_MAX_US) {
@@ -604,15 +587,14 @@ static void race_cal_unresolved(const RaceSlot *slot) {
   int32_t from = race_cal_mod((int32_t)race_cal.origin + race_cal.lo + RACE_CAL_BURST_LEAD_US, per) - RACE_CAL_BURST_LEAD_US;
   uint8_t which = 0U;
   int32_t at = 0;
-  uint32_t reads = (width < per) ? race_cal_slots(slot, &which, &at) : RACE_READS;
-  if ((reads == 1U) && (which != 0U) && (width > RACE_CAL_ZONE_US)) {
-    reads = RACE_READS;  // too wide to say it is that one. The burst's is where the hold is anyway
-  }
+  uint32_t reads = race_cal_slots(slot, &which, &at);
+  // one read in them is that read, unless they are too wide to say so. The burst's is where the hold is anyway
+  bool one = (reads == 1U) && (width < per) && ((which == 0U) || (width <= RACE_CAL_ZONE_US));
   if (!above && ((from + width) <= RACE_CAL_BURST_MAX_US)) {
     race_cal_finish(slot, RACE_READ_BURST, false);  // behind the beacon, where its burst keeps our frame out
   } else if (!above && (width <= RACE_CAL_COARSE_US) && race_cal.ever_stale) {
     race_cal_finish(slot, RACE_READ_TIMED, false);
-  } else if (reads == 1U) {
+  } else if (one) {
     if (which != 0U) {
       race_cal.lo = at - (RACE_CAL_SLOT_US / 2);
       race_cal.hi = at + (RACE_CAL_SLOT_US / 2);

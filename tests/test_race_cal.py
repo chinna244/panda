@@ -23,8 +23,8 @@ from opendbc.car.structs import CarParams
 from panda.tests.libpanda import libpanda_py
 from panda.tests import test_race
 from panda.tests.test_race import (BEACON_US, BURST_US, CRZ_EVENTS, CRZ_INFO, ENGINE, HOLD_BUFS, HOLD_ID, HOLD_US, OURS_US, PERIOD,
-                                   RADAR, RADAR_US, RADAR_RACE, Bus, Telemetry, crz_info, hold_buf, hw_log, hw_log_n, hw_pending, lib, ramp,
-                                   sdiff, timer, timer_armed, timer_at)
+                                   RADAR, RADAR_US, RADAR_RACE, Bus, crz_info, hold_buf, hw_log, hw_log_n, hw_pending, lib, ramp,
+                                   sdiff, tel, timer, timer_armed, timer_at)
 
 QUEUE_US = 200   # from our frame being queued to its start on a free bus
 GAP_US = 6       # between frames
@@ -36,16 +36,6 @@ CHECK_US = 5000  # a Denso PCM unpacks CRZ_INFO this often (PW8G and PX2H firmwa
 NEEDED, SWEEP, DONE, FAILED = 1, 2, 3, 4
 MEASURED, SEED, ECHO = 1, 2, 3
 
-
-
-class TelemetryMore(Telemetry):
-  """race_telemetry_t with the part appended after the kept frames' counts."""
-  _pack_ = 1
-  _fields_ = [("gap_free", ctypes.c_uint32), ("gap_1ms", ctypes.c_uint16), ("gap_2ms", ctypes.c_uint16), ("gap_over", ctypes.c_uint16),
-              ("cal_answer", ctypes.c_uint8), ("cal_pending", ctypes.c_uint8)]
-
-
-tel = TelemetryMore.in_dll(lib, "race_telemetry")
 lib.race_timer_fire.argtypes, lib.race_timer_fire.restype = [], None
 lib.race_cal_seed.argtypes, lib.race_cal_seed.restype = [ctypes.c_uint32, ctypes.c_uint8, ctypes.c_uint32], None
 
@@ -68,8 +58,8 @@ class Car:
   before the radar's frame is due, in that share of the cycles, its own period `per` (None: the radar's, so it stays
   where it is against the radar's frame; another, and it drifts across it).
 
-  A timer armed for a time already past does not fire, as the microsecond timer's compare does not until the counter
-  comes round again (71 minutes): late_timers counts them."""
+  A timer armed for a time already past fires at once, as race_hw_timer_arm has it (the compare alone would not match
+  until the counter came round, 71 minutes on). The race is to arm none: late_timers counts them."""
 
   def __init__(self, test, radar_phase, beacon_phase, read=1000, radar_per=PERIOD, beacon_per=PERIOD, op_per=PERIOD,
                echo_lag=3, burst_us=BURST_US, echo=True, train_us=0, echo_every=ECHO_EVERY, radar_jitter=0, seed=0, check_us=0,
@@ -78,7 +68,6 @@ class Car:
     self.blocks = [{"lead": lead, "len": length, "share": share, "per": per or radar_per, "own": per is not None,
                     "base": radar_phase - lead, "due": radar_phase - lead} for lead, length, share, per in blocks]
     self.late_timers, self.timer_was = 0, [None, None]
-    self.radar_was_due, self.lates = radar_phase, []   # how long after it was due each radar frame started
     self.check_us, self.new, self.seen_ctr = check_us, None, None
     self.read_us, self.echo_lag, self.burst_us, self.echo, self.train_us = read, echo_lag, burst_us, echo, train_us
     self.radar_per, self.beacon_per, self.op_per = radar_per, beacon_per, op_per
@@ -194,7 +183,6 @@ class Car:
       self.ctr = (self.ctr + 1) & 0xF
       dat = crz_info(self.ctr, IDLE_RAW, active=self.driving)
       self.radar_end = self.now
-      self.lates.append(self.now - RADAR_US - self.radar_was_due)
       self.pcm_rx(dat, False)
       self.rx(CRZ_INFO, dat)
       self.cycles += 1
@@ -225,12 +213,12 @@ class Car:
         ev.append((b["due"], 4, ("block", b)))
       for i in (0, 1):
         if timer_armed[i]:
-          ahead = sdiff(timer_at[i], int(self.now) & 0xFFFFFFFF)
-          if ahead >= 0:
-            ev.append((self.now + ahead, 5 + i, ("timer", i)))
-          elif self.timer_was[i] != timer_at[i]:
-            self.late_timers += 1   # armed for a time already past: it does not fire
-          self.timer_was[i] = timer_at[i]
+          at = timer_at[i]
+          ahead = sdiff(at, int(self.now) & 0xFFFFFFFF)
+          if ahead < 0 and self.timer_was[i] != at:
+            self.late_timers += 1   # armed for a time already past
+          self.timer_was[i] = at
+          ev.append((self.now + max(ahead, 0), 5 + i, ("timer", i)))
         else:
           self.timer_was[i] = None
       if self.on_bus is not None:
@@ -251,7 +239,6 @@ class Car:
         self.tick += self.beacon_per
       elif what == "radar":
         self.pending["radar"] = True
-        self.radar_was_due = self.now
         if self.train_us:
           self.pending["train"] = True
         late = self.rng.randint(0, self.radar_jitter) if self.radar_jitter else 0
@@ -706,27 +693,21 @@ class TestRaceCal(unittest.TestCase):
     # tester's PYKB 17 to 22 bus errors a measurement with no hold sent.
     # It took a read up to 3 ms behind the radar's frame, which ours is placed at the top of the period for, and
     # a bus that keeps the radar's frame back (here as a PW67's does: 0.25 / 0.98 / 1.86 ms at p50 / p90 / p99):
-    # the drop was armed for a time already past, which the timer does not match (late_timers), allowed nothing for
-    # the radar starting ahead of its earliest start so far, and stopped guarding once the measurement ended.
+    # the drop was armed for a time already past, which the timer then did not match (late_timers), allowed nothing
+    # for the radar starting ahead of its earliest start so far, and stopped guarding once the measurement ended.
     # Before: 9 of these 18 sent a frame of ours behind the radar's next one (its counter the one before, which
     # Car's own check stops at), or had it pending as that frame started.
-    read, meets, late, runs = -9016, 0, 0, 0
+    read = -9016
     for behind in range(-1000, 3500, 500):
       for seed in range(2):
         with self.subTest(behind=behind, seed=seed):
           configure()
           car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + behind - read, read=read, radar_per=PERIOD - 1, seed=seed, blocks=BUSY)
-          for _ in range(300):
-            car.run(10)
-            if tel.cal_state in (DONE, FAILED):
-              break
+          self.measure(car, cycles=3000)
           car.run(50)   # and a frame of ours left over from the measurement
-          meets, late, runs = meets + car.meets, late + car.late_timers, runs + 1
           self.assertEqual((0, 0), (car.meets, car.late_timers))
           if tel.cal_state == DONE:
-            self.assertEqual(READ_TIMED, tel.read)
-            self.assertLess(abs(sdiff(tel.read_phase, read % PERIOD)), 300)
-    self.assertEqual((0, 0, 18), (meets, late, runs))
+            self.assert_read_in_use(read, within=300)
 
   def test_the_radar_drifting_does_not_move_the_answer(self):
     # 5 us a cycle, three times what the cars drift: the read is placed in the PCM's time
@@ -768,9 +749,9 @@ class TestRaceCal(unittest.TestCase):
     self.assertEqual(PERIOD, tel.cal_width)  # nothing bounded: the whole period, not the last answer's 0.1 ms
     self.assert_read_in_use(read)
 
-  def assert_read_in_use(self, read):
+  def assert_read_in_use(self, read, within=200):
     self.assertEqual(READ_TIMED, tel.read)
-    self.assertLess(abs(sdiff(tel.read_phase, read % PERIOD)), 200)
+    self.assertLess(abs(sdiff(tel.read_phase, read % PERIOD)), within)
 
   def test_nothing_is_sent_once_measured(self):
     car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 9000, read=-3930)

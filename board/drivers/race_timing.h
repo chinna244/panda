@@ -167,6 +167,11 @@ static uint32_t race_track_next(const RaceTrack *t) {
   return race_track_at(t, t->n + 1U);
 }
 
+// The earliest its next frame is expected to start.
+static uint32_t race_track_earliest(const RaceTrack *t) {
+  return race_track_next(t) - race_track_slack(t);
+}
+
 static bool race_track_locked(const RaceTrack *t) {
   return (t->seen >= RACE_TRACK_LOCKED) && (t->count >= 4U) && (race_track_slack(t) < RACE_SLACK_MAX_US);
 }

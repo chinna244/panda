@@ -220,7 +220,7 @@ static uint8_t race_keep_plan(const RaceSlot *slot, uint32_t start, uint32_t unt
 static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   bool due = false;
   uint32_t slack = race_track_slack(&race_sender);
-  uint32_t next = race_track_next(&race_sender) - slack;  // the earliest it can be
+  uint32_t next = race_track_earliest(&race_sender);
   uint32_t start = next - slot->hold_lead_us - race_track_spread(&race_sender);
   uint32_t beacon = 0U;
   race_hold_armed = false;
