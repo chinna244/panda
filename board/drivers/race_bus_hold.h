@@ -78,6 +78,9 @@ static uint32_t race_hold_queued = 0U;
 #define RACE_ERROR_PAUSE 250U
 // One error alone is the bus's everyday noise: the race is without its hold for only this many frames
 // (0.5 s). A second within RACE_ERROR_MEMORY frames (30 s) is a bus in trouble.
+// Both count the sender's frames whether the race runs or not (race_rx_sender). Counted only in raced frames, a
+// pause from errors at a stop waited out the minutes until cruise engaged, and the error memory with it
+// (tester e35248afdcdb8f0f, SHBT-188K2-F, drive 0000009f: holds off as the race began, the radar took the PCM).
 #define RACE_ERROR_PAUSE_ONE 25U
 #define RACE_ERROR_MEMORY 1500U
 static bool race_errors_known = false;
@@ -225,7 +228,6 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   uint32_t beacon = 0U;
   race_hold_armed = false;
   race_hold_cut = false;
-  race_hold_errors(slot);
   bool to_beacon = !race_read_timed();
   uint32_t half = to_beacon ? 0U : race_read_half;
   uint32_t over = to_beacon ? RACE_HOLD_OVER_US : (RACE_READ_OVER_US + half);

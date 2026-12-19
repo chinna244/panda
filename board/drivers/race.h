@@ -212,6 +212,7 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
     race_telemetry.sender_per_q8 = race_sender.per_q8;
     race_telemetry.sender_early = (uint16_t)race_sender.early;
     race_telemetry.sender_jitter = (uint16_t)race_sender.late;
+    race_hold_errors(slot);  // every sender frame, raced or not: the pause and the error memory run in time
   }
   if (fire && !race_fire_pending && race_fire_cal) {
     race_cal_guard_arm();

@@ -653,6 +653,25 @@ class TestRace(unittest.TestCase):
     self.run_bus(bus, 400, start=300)
     self.assertEqual(0, tel.hold_paused)
 
+  def test_the_error_pause_runs_out_while_the_race_is_idle(self):
+    # Errors at a stop, then cruise off for a while: the holds are back as soon as it engages again
+    # (tester e35248afdcdb8f0f, drive 0000009f: the pause had waited for the race and the radar took the PCM).
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
+    self.run_bus(bus, 100)
+    hw_errors.value += 2
+    self.run_bus(bus, 110, start=100)
+    self.assertEqual(1, tel.hold_paused)
+    for n in range(110, 1800):  # 34 s without a race: openpilot sends nothing
+      bus.cycle(n, op_accel_raw=None)
+    self.assertEqual(0, tel.hold_paused)
+    holds = tel.holds
+    self.run_bus(bus, 1900, start=1800)
+    self.assertGreater(tel.holds, holds + 80)
+    # and one error now is alone: the two at the stop are over 30 s back
+    hw_errors.value += 1
+    self.run_bus(bus, 1930, start=1900)
+    self.assertEqual(0, tel.hold_paused)
+
   def test_a_hold_outlasts_a_late_interrupt(self):
     # The hold frames are queued again from the interrupt that says one left the bus. Owner's car, drive 000001f9:
     # with two buffers the radar's frame got the bus three to eight frames into a hold, whenever that interrupt
