@@ -90,6 +90,26 @@ typedef struct __attribute__((packed)) {
   uint16_t guard_kept;     // holds the guard wanted left out but ran: the at-risk cycle before went unheld
   uint16_t guard_late;     // feedback frames more than RACE_GUARD_LATE_US after the one before
   uint16_t guard_gap_max;  // the longest gap between two feedback frames, us (a stream stopped for longer is not one)
+  // appended, so readers of the 140 bytes before stay right: frames a hold keeps in their place (slot keep_addrs)
+  uint16_t keep_waits;     // holds started once the kept frames due ahead of them had gone out, not on the timer
+  uint16_t keep_late;      // holds started at the latest with a kept frame still to come
+  uint16_t keep_caught;    // kept frames a hold kept back (due inside it, not out before it started)
+  uint16_t keep_yields;    // holds left out: the sender's frame came while one waited for a kept frame (ours followed)
+  // appended, so readers of the 148 bytes before stay right: what hold_gap_us has to cover, and what the last measurement said
+  uint32_t gap_free;       // raced cycles with the sender's frame not kept back by a hold: of those, our frame ended
+  uint16_t gap_1ms;        // over 1 ms after the sender's,
+  uint16_t gap_2ms;        // over 2 ms,
+  uint16_t gap_over;       // and over hold_gap_us, further than a hold reaches for
+  uint8_t cal_answer;      // the last measurement's answer, RACE_READ_* + 1 (0: none under this mode yet)
+  uint8_t cal_pending;     // it is not the read in use: an answer on none of the slot's reads moves the hold only once the next agrees (race_cal.h)
+  // appended, so readers of the 160 bytes before stay right: the shadow slot's copy (race_shadow.h). Until it has left
+  // the bus the sender's frame is the newest a receiver has, so this is how long a cycle the dash can show the radar's lead
+  uint32_t shadow_sent;    // copies that followed the sender's frame onto the bus,
+  uint32_t shadow_us;      // and how long after its end theirs came, us, summed (the mean: over shadow_sent)
+  uint16_t shadow_1ms;     // of those, over 1 ms after,
+  uint16_t shadow_2ms;     // and over 2 ms
+  uint16_t shadow_max;     // the longest, us
+  uint16_t shadow_lost;    // copies not sent: the one before was still pending at the sender's next frame
 } race_telemetry_t;
 #define RACE_CAL_NONE 0U     // nothing to measure: the slot names no echo
 #define RACE_CAL_NEEDED 1U   // not measured: starts on the sender's next frame the receiver ignores

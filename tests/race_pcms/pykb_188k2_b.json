@@ -1,0 +1,105 @@
+{
+ "pcm": "PYKB-188K2-B",
+ "car": "MAZDA_3",
+ "made_by": "openpilot/sunnypilot/system/race_probe/pcm_fixture.py",
+ "source": [
+  {
+   "route": "00000157--2f740c7ac7",
+   "commit": "fb0d5c6c82",
+   "segments": 32,
+   "used_s": [
+    31.0,
+    1900.7
+   ],
+   "cycles": 95004,
+   "unheld_samples": 19121,
+   "reads_in_use": [
+    {
+     "t_s": 10.1,
+     "kind": "burst",
+     "phase_us": null,
+     "source": null
+    },
+    {
+     "t_s": 1684.0,
+     "kind": "timed",
+     "phase_us": 5734,
+     "source": "measured"
+    }
+   ]
+  }
+ ],
+ "beacon": {
+  "period_us": 19999.977,
+  "late_us": {
+   "p50": 171,
+   "p90": 692,
+   "p99": 1293
+  }
+ },
+ "radar": {
+  "period_us": 19999.707,
+  "drift_us_per_cycle": -0.27,
+  "drift_from_can_us_per_cycle": -0.28,
+  "late_us": {
+   "p50": 83,
+   "p90": 510,
+   "p99": 1185
+  }
+ },
+ "keep": {
+  "0x21f": {
+   "clock": "pcm",
+   "drift_us_per_cycle": -0.03,
+   "start_us": {
+    "p5": 1900,
+    "p50": 2800,
+    "p95": 4000,
+    "samples": 19121
+   }
+  },
+  "0x21e": {
+   "clock": "own",
+   "drift_us_per_cycle": -0.18,
+   "fit_drift_us_per_cycle": [
+    -0.12
+   ],
+   "explained": [
+    0.94
+   ],
+   "late_us": {
+    "p5": -500,
+    "p50": 100,
+    "p95": null,
+    "samples": 895
+   }
+  }
+ },
+ "train": {
+  "gap_us": {},
+  "gap_samples": 0,
+  "train_us": null,
+  "ids_after_radar": [
+   "0x75",
+   "0x86",
+   "0x215",
+   "0x82",
+   "0x76",
+   "0x165",
+   "0x203",
+   "0x202"
+  ]
+ },
+ "reads": [
+  {
+   "route": "00000157--2f740c7ac7",
+   "t_s": 1684.0,
+   "kind": "timed",
+   "phase_us": 5734,
+   "lo_us": 5584,
+   "width_us": 301,
+   "renew": 3,
+   "radar_after_beacon_us": 13220
+  }
+ ]
+}

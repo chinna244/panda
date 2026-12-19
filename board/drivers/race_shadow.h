@@ -10,6 +10,9 @@
 static CANPacket_t shadow_op;
 static uint32_t shadow_op_ts = 0U;
 static bool shadow_op_held = false;
+// the copy on its way: when the sender's frame it follows ended
+static uint32_t shadow_sender_end = 0U;
+static bool shadow_pending = false;
 
 // ---- shadowing
 //
@@ -51,11 +54,34 @@ static void shadow_rx(const ShadowSlot *slot, const CANPacket_t *rx, uint8_t bus
       bool built = safety_shadow_build(rx, &shadow_op, op_age, &out);
       mpu_safety_close();
       if (built) {
-        (void)race_hw_send(slot->bus, RACE_BUF_SHADOW, &out, true);
+        uint32_t now = microsecond_timer_get();
+        if (race_hw_send(slot->bus, RACE_BUF_SHADOW, &out, true)) {
+          shadow_sender_end = now;
+          shadow_pending = true;
+        } else {
+          race_telemetry.shadow_lost = race_count16(race_telemetry.shadow_lost);
+        }
       }
     }
   } else {
     // not the slot's, or nothing asked for
+  }
+}
+
+// The copy left the bus: counted by how long the sender's frame was the newest (race_tx_done).
+static void shadow_tx_done(uint32_t now) {
+  if (shadow_pending) {
+    uint32_t us = get_ts_elapsed(now, shadow_sender_end);
+    shadow_pending = false;
+    race_telemetry.shadow_sent += 1U;
+    race_telemetry.shadow_us += us;
+    if (us > 1000U) {
+      race_telemetry.shadow_1ms = race_count16(race_telemetry.shadow_1ms);
+    }
+    if (us > 2000U) {
+      race_telemetry.shadow_2ms = race_count16(race_telemetry.shadow_2ms);
+    }
+    race_telemetry.shadow_max = (uint16_t)MAX(MIN(us, 0xFFFFU), (uint32_t)race_telemetry.shadow_max);
   }
 }
 
