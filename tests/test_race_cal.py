@@ -796,15 +796,18 @@ class TestRaceCal(unittest.TestCase):
 
   def test_the_race_holds_for_the_measured_read(self):
     # q = 4 with the radar's frame ending 100 us before the read: unheld, every read finds the radar's frame.
-    # Measured while stopped, the first raced cycle is already held.
-    read = -3930
-    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100 - read, read=read)
-    self.measure(car)
-    self.assert_timed(read, within=250)  # right behind the radar's frame: bounded to the gap between it and ours
-    holds = tel.holds
-    self.assertEqual(0, self.race(car))
-    self.assertGreater(tel.holds - holds, 500)
-    self.assertEqual(0, tel.read_moves)
+    # Measured while stopped, the first raced cycle is already held. Likewise off the slot's reads, where the
+    # SHBT-188K2-F read on two drives (6.7 and 13.8 ms after 0xFD)
+    for read in (-3930, 6710 - PERIOD, 13837 - PERIOD):
+      with self.subTest(read=read):
+        configure()
+        car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100 - read, read=read)
+        self.measure(car)
+        self.assert_timed(read, within=250)  # right behind the radar's frame: bounded to the gap between it and ours
+        holds = tel.holds
+        self.assertEqual(0, self.race(car))
+        self.assertGreater(tel.holds - holds, 500)
+        self.assertEqual(0, tel.read_moves)
 
   def test_unmeasured_that_race_is_lost_until_the_echo_places_the_read(self):
     # the same car with nothing measured (openpilot never asked): the backstop finds the read from the lost race
@@ -973,12 +976,16 @@ class TestRaceCal(unittest.TestCase):
     self.assert_timed(read)
     self.assertEqual(0, tel.cal_pending)
     self.assertEqual(0, self.race(car))
-    # with nothing handed over the first answer is the hold's at once
-    configure()
-    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 9000, read=read)
-    self.measure(car)
-    self.assert_timed(read)
-    self.assertEqual(0, tel.cal_pending)
+    # with nothing handed over the first answer is the hold's at once: a part that reads anew at every power-up is
+    # handed nothing (openpilot race_read.py FRESH_PCMS; the SHBT-188K2-F, 6.7 ms after 0xFD on one drive)
+    for read in (-6500, 6710 - PERIOD):
+      with self.subTest(read=read):
+        configure()
+        car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 9000, read=read)
+        self.measure(car)
+        self.assert_timed(read)
+        self.assertEqual(0, tel.cal_pending)
+        self.assertEqual(0, self.race(car))
 
   def test_a_read_placed_anew_on_one_of_the_slots_is_followed_at_once(self):
     # the owner's PX2G-188K2-H, drives 000001ff and 00000200: the burst's read on every drive before, 9 ms before
