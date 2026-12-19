@@ -76,12 +76,12 @@ static uint32_t race_hold_queued = 0U;
 // A bus error switches the holds off for this many sender frames (5 s at 50 Hz): the race goes on
 // without them, and a bus in trouble is not loaded further.
 #define RACE_ERROR_PAUSE 250U
-// One error alone is the bus's everyday noise: the race is without its hold for only this many frames
-// (0.5 s). A second within RACE_ERROR_MEMORY frames (30 s) is a bus in trouble.
-// Both count the sender's frames whether the race runs or not (race_rx_sender). Counted only in raced frames, a
+// One error alone is the bus's everyday noise and leaves the holds on: a second within RACE_ERROR_MEMORY frames (30 s)
+// is a bus in trouble. Even 0.5 s without the hold, with the sender's frame where the receiver reads, loses the race:
+// the radar is taken every cycle, and five of its echoes in a second end cruise (opendbc RACE_RADAR_TAKEN).
+// The pause and the memory count the sender's frames whether the race runs or not (race_rx_sender). Counted only in raced frames, a
 // pause from errors at a stop waited out the minutes until cruise engaged, and the error memory with it
 // (tester e35248afdcdb8f0f, SHBT-188K2-F, drive 0000009f: holds off as the race began, the radar took the PCM).
-#define RACE_ERROR_PAUSE_ONE 25U
 #define RACE_ERROR_MEMORY 1500U
 static bool race_errors_known = false;
 static uint32_t race_hold_pause = 0U;
@@ -100,7 +100,7 @@ static void race_hold_errors(const RaceSlot *slot) {
   if (race_errors_known && (errors != race_errors_seen)) {
     race_telemetry.bus_errors += errors - race_errors_seen;
     bool alone = ((errors - race_errors_seen) == 1U) && (race_error_age >= RACE_ERROR_MEMORY);
-    race_hold_pause = alone ? RACE_ERROR_PAUSE_ONE : RACE_ERROR_PAUSE;
+    race_hold_pause = alone ? 0U : RACE_ERROR_PAUSE;
     race_error_age = 0U;
   } else if (race_hold_pause > 0U) {
     race_hold_pause -= 1U;

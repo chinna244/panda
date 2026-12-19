@@ -638,20 +638,36 @@ class TestRace(unittest.TestCase):
     self.assertEqual(0, tel.hold_paused)
     self.assertGreater(tel.holds, holds + 50)
 
-  def test_one_bus_error_alone_pauses_the_holds_only_briefly(self):
-    # an error now and then is a car's bus as it is: 0.5 s without the hold, not 5 s. Two within 30 s is trouble.
+  def test_one_bus_error_alone_leaves_the_holds_on(self):
+    # an error now and then is a car's bus as it is: even 0.5 s unheld loses the race with the radar on the read.
+    # Two within 30 s is trouble.
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
     self.run_bus(bus, 100)
+    holds = tel.holds
     hw_errors.value += 1
-    self.run_bus(bus, 110, start=100)
-    self.assertEqual(1, tel.hold_paused)
-    self.run_bus(bus, 135, start=110)
+    self.run_bus(bus, 130, start=100)
     self.assertEqual(0, tel.hold_paused)
+    self.assertGreaterEqual(tel.holds, holds + 29)
     hw_errors.value += 1
-    self.run_bus(bus, 300, start=135)
+    self.run_bus(bus, 300, start=130)
     self.assertEqual(1, tel.hold_paused)
     self.run_bus(bus, 400, start=300)
     self.assertEqual(0, tel.hold_paused)
+
+  def test_one_bus_error_with_the_radar_on_a_timed_read_loses_nothing(self):
+    # the SHBT-188K2-F's read sits mid-cycle, clear of the burst; with the radar's frame just ahead of it every cycle
+    # needs the hold, so a pause of any length lets the radar's frame be read
+    read = RADAR + RADAR_US + 100
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=read - READ_Q4_US, read_us=READ_Q4_US)
+    for n in range(400):
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertEqual(1, tel.read)
+    stale = len(bus.stale)
+    hw_errors.value += 1
+    for n in range(400, 500):
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertEqual(stale, len(bus.stale))
+    self.assertEqual(list(range(400, 500)), bus.held[-100:])
 
   def test_the_error_pause_runs_out_while_the_race_is_idle(self):
     # Errors at a stop, then cruise off for a while: the holds are back as soon as it engages again
@@ -669,7 +685,7 @@ class TestRace(unittest.TestCase):
     self.assertGreater(tel.holds, holds + 80)
     # and one error now is alone: the two at the stop are over 30 s back
     hw_errors.value += 1
-    self.run_bus(bus, 1930, start=1900)
+    self.run_bus(bus, 1905, start=1900)
     self.assertEqual(0, tel.hold_paused)
 
   def test_a_hold_outlasts_a_late_interrupt(self):
@@ -694,16 +710,16 @@ class TestRace(unittest.TestCase):
     # rests on is that frame late. When it moves off, the radar's frame starts 260 us early: ahead of a hold that
     # leads by 200 (owner's car, drive 000001f9: the radar's frame starting within 70 us of the hold). What the bus
     # has been seen to do is added to the lead, so the second time the hold is there first.
-    blocked = lambda n: 260 if (n < 60) or (200 <= n < 300) else 0  # noqa: E731
+    blocked = lambda n: 260 if (n < 60) or (200 <= n < 550) else 0  # noqa: E731
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 2400, radar_late=blocked)
     self.run_bus(bus, 200, op_accel_raw=4000)
     self.assertEqual((1, 0), (tel.hold_misses, tel.hold_slips))
     self.assertGreater(tel.sender_early, 20)
-    hw_errors.value += 1  # no holds for half a second: the prediction rests on the late starts again
-    self.run_bus(bus, 500, start=200, op_accel_raw=4000)
+    hw_errors.value += 2  # no holds for 5 s: the prediction rests on the late starts again
+    self.run_bus(bus, 700, start=200, op_accel_raw=4000)
     self.assertGreater(tel.sender_jitter, 200)
     self.assertEqual((1, 0), (tel.hold_misses, tel.hold_slips))
-    self.assertEqual([], [n for n in bus.stale if n >= 230])
+    self.assertEqual([], [n for n in bus.stale if n >= 480])
 
   def test_a_hold_too_long_starts_late_instead_of_not_at_all(self):
     # the radar's frame due 3.12 ms ahead of 0xFD: the hold from the lead to past the beacon is over the 4 ms the
