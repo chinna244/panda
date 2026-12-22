@@ -59,8 +59,6 @@ for name, argtypes, restype in (
   ("race_test_set_state", [ctypes.c_bool, ctypes.c_bool], None),
   ("race_test_reset", [], None),
   ("race_timer_hold", [], None),
-  ("race_probe_set", [ctypes.c_uint32, ctypes.c_uint8], None),
-  ("race_probe_skip", [ctypes.c_uint32], None),
 ):
   getattr(lib, name).argtypes = argtypes
   getattr(lib, name).restype = restype
@@ -614,16 +612,12 @@ class TestRace(unittest.TestCase):
     self.assertGreater(tel.holds - held, 350)
     self.assertEqual([], [n for n in bus.stale if n >= 9300])
 
-  def test_probe_overrides_need_the_probe_slot(self):
+  def test_only_the_probe_slot_races_without_the_hold(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
-    lib.race_probe_set(0, 1)  # never hold: refused without RACE_PROBE
     self.run_bus(bus, 100)
     self.assertGreater(tel.holds, 0)
     self.assertEqual(0, tel.probe)
-
-  def test_probe_can_switch_the_hold_off(self):
     configure(RADAR_RACE | RACE_PROBE, allowed=False, moving=False)
-    lib.race_probe_set(0, 1)
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
     self.run_bus(bus, 100, op_accel_raw=4095 + 300, radar_active=False)  # parked, radar's ACC off
     self.assertEqual(1, tel.probe)
@@ -974,23 +968,6 @@ class TestRace(unittest.TestCase):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 9000)
     for n in range(200):
       self.assertEqual(0, bus.cycle(n, op_accel_raw=4096))
-
-  def test_probe_skips_a_fire(self):
-    configure(RADAR_RACE | RACE_PROBE, allowed=False, moving=False)
-    lib.race_probe_set(0, 1)
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
-    sent = []
-    for n in range(40):
-      if n == 20:
-        lib.race_probe_skip(1)
-      sent.append(bus.cycle(n, op_accel_raw=4095 + 300, radar_active=False))
-    self.assertEqual([1] * 20 + [0] + [1] * 19, sent)
-
-  def test_probe_skip_needs_the_probe(self):
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
-    self.run_bus(bus, 10)
-    lib.race_probe_skip(5)
-    self.run_bus(bus, 20, start=10)
 
 
 RACE_BUF_SHADOW = 5

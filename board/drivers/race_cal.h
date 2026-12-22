@@ -506,7 +506,7 @@ static void race_cal_start(const RaceSlot *slot, uint32_t now) {
 // The sender's frame (its end at now): whether ours follows it, and how long after. Ours is late
 // on purpose only on a frame the mode says the receiver ignores.
 static uint32_t race_cal_sender(const RaceSlot *slot, const CANPacket_t *stock, uint32_t now, uint32_t dur, bool *fire) {
-  uint32_t wait_us = race_probe.active ? race_probe.delay_us : slot->delay_us;
+  uint32_t wait_us = slot->delay_us;
   *fire = true;
   race_cal_guard = false;  // the sender's frame is here: what was queued for the last one is done, or was dropped
   if ((slot->echo_addr != 0U) && !slot->probe) {

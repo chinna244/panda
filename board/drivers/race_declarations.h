@@ -27,8 +27,6 @@ uint32_t race_hw_errors(uint8_t bus);  // bus errors counted so far
 void race_timer_fire(void);
 void race_timer_hold(void);
 void race_tx_done(uint8_t buf, uint32_t now);
-void race_probe_set(uint32_t delay_us, uint8_t hold_mode);
-void race_probe_skip(uint32_t fires);
 void race_reset(void);
 void race_cal_seed(uint32_t phase_us, uint8_t kind, uint32_t half_us);
 uint32_t race_comms(uint8_t request, uint16_t param1, uint16_t param2, uint8_t *resp);

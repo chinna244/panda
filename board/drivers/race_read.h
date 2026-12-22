@@ -5,7 +5,6 @@
 
 #include "board/drivers/race_declarations.h"
 #include "board/drivers/race_timing.h"
-#include "board/drivers/race_probe.h"
 #include "board/drivers/race_bus_hold.h"
 
 // Finding the receiver's read from a race that is being lost (slot echo_addr and read_us): the
@@ -136,8 +135,8 @@ static bool race_read_was_late(void) {
 
 // The receiver's echo frame.
 static void race_read_echo(const RaceSlot *slot, const CANPacket_t *echo) {
-  // not under the calibration overrides or the measurement: they move our frame about on purpose
-  if ((race_cycle_count >= RACE_READ_RING) && !race_probe.active && !race_cal_active) {
+  // not in the parked test, which holds nothing, or the measurement, which moves our frame about on purpose
+  if ((race_cycle_count >= RACE_READ_RING) && !slot->probe && !race_cal_active) {
     race_telemetry.echo_frames += 1U;
     if (race_read_ours(echo)) {
       race_read_stale = 0U;

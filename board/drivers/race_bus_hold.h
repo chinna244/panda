@@ -5,7 +5,6 @@
 
 #include "board/drivers/race_declarations.h"
 #include "board/drivers/race_timing.h"
-#include "board/drivers/race_probe.h"
 
 // The arbitration hold (slot period_us != 0): hold frames keep the bus
 // from just before the sender's frame until the receiver's beacon. See the overview in race.h.
@@ -283,7 +282,7 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
     beacon = next + race_cal_hold_us;
     race_hold_cut = false;  // the measurement's own hold
   }
-  if ((race_probe.active && (race_probe.hold_mode == 1U)) || (race_hold_pause > 0U)) {
+  if (slot->probe || (race_hold_pause > 0U)) {
     due = false;
   }
   race_keep_risk = 0U;
