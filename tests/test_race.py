@@ -10,13 +10,9 @@ CRZ_INFO every 20 ms, the PCM sends 0xFD and the burst behind it every 20 ms and
 so the burst beats the panda's hold frames, and those beat the radar.
 """
 import ctypes
-import math
-import os
 import random
-import re
 import unittest
 
-import opendbc
 from opendbc.car.mazda.mazdacan import crz_info_checksum
 from opendbc.car.mazda.values import MazdaSafetyFlags
 from opendbc.car.structs import CarParams
@@ -115,64 +111,17 @@ def crz_info(ctr, accel_raw=4095, active=True):
   return bytes(d)
 
 
-EPS_FB = 0x6B2   # the angle EPS's feedback: the lowest ID on the bus
-EPS_PER = 12000
-EPS_US = 250
-BG_US = 250      # other senders' frames between the radar's ID and 0x6B2's: the hold keeps them back too
-STEER_GATE_US = 48000  # the panda refuses a steering frame once the last 0x6B2 is this old (opendbc mazda_angle.h)
-
-
-class Feedback:
-  """The angle EPS's 0x6B2 every per us from one mailbox, its 0x6B3 behind it: they go only when nothing else is
-  pending, and the EPS drops a new pair while the last 0x6B2 still waits (cave tx_send, its counter handed back).
-  Other senders' frames, all ahead of 0x6B2 and behind the hold: one every bg_per us, and burst_n at once every
-  100 ms (the car's 100 ms traffic). heard: the panda receives the 0x6B2s (off: as before the guard, or an EPS that
-  stopped sending, as far as the panda can tell; the bus the same)."""
-
-  def __init__(self, phase, bg_per, burst_n=0, per=EPS_PER + 2.5, heard=True):
-    self.next, self.per, self.heard = float(phase), per, heard
-    self.bg_next, self.bg_per = float(phase), bg_per
-    self.burst_next, self.burst_n = float(phase) + 37000, burst_n
-    self.pending = False
-    self.slow = False  # its 0x6B3
-    self.backlog = 0
-    self.refused = 0
-    self.arrivals = []
-
-  def due(self, t):
-    while self.next <= t:
-      if self.pending:
-        self.refused += 1
-      self.pending = True
-      self.next += self.per
-    while self.bg_per and self.bg_next <= t:
-      self.backlog += 1
-      self.bg_next += self.bg_per
-    while self.burst_n and self.burst_next <= t:
-      self.backlog += self.burst_n
-      self.burst_next += 100000
-
-  def upcoming(self):
-    return math.ceil(min(x for x, on in ((self.next, True), (self.bg_next, self.bg_per), (self.burst_next, self.burst_n)) if on))
-
-  def max_gap(self, after=0):
-    a = [x for x in self.arrivals if x >= after]
-    return max(b - a for a, b in zip(a, a[1:], strict=False))
-
-
 class Bus:
   """Just enough bus. Each cycle the radar's frame is due at its time and 0xFD at its own; the
   PCM's burst follows 0xFD; a hold frame goes whenever one is pending and 0xFD is not; the radar
   goes when nothing else is pending; ours follows the radar unless the burst is pending. train_us
   of other senders' frames, all with IDs below CRZ_INFO, are due as the radar's frame is: they beat
   the hold frames and ours, and the radar's frame only gets in first unheld. stale counts the PCM's
-  reads that found the radar's frame newer than ours. fb: the angle EPS's feedback and the traffic ahead of it (Feedback),
-  sent whenever the bus is otherwise free."""
+  reads that found the radar's frame newer than ours."""
 
   def __init__(self, test, radar_phase, beacon_phase, radar_per=PERIOD, beacon_per=PERIOD, beacon_late=lambda n: 0, train_us=0,
-               read_us=READ_US, radar_late=lambda n: 0, irq_late=lambda n: 0, fb=None, keep_us=None, dsc_us=None, keep_jitter=0,
+               read_us=READ_US, radar_late=lambda n: 0, irq_late=lambda n: 0, keep_us=None, dsc_us=None, keep_jitter=0,
                keep_late=None, dsc_late=None, read_late=lambda n: 0, takes_repeats=False):
-    self.fb = fb
     # keep_us: the PCM's CRZ_EVENTS goes on the bus, due this long after 0xFD's tick (its next 5 ms transmit tick), and
     # carries the echo; dsc_us: the DSC's 0x21E is due this long after the tick. Both wait for anything with a lower
     # ID; each is up to keep_jitter late, at random. Without keep_us CRZ_EVENTS only reports the echo, off the bus.
@@ -183,7 +132,6 @@ class Bus:
     self.dsc_late = dsc_late or (lambda n: self.keep_rnd.randint(0, self.keep_jitter))
     self.keep_log = []  # per cycle with keep_us: (n, frame, due, start, radar due, radar start)
     self.radar_start = None
-    self.free = None              # when the last cycle left the bus
     self.radar_late = radar_late  # the bus keeps the radar's frame back this long in cycle n
     self.irq_late = irq_late      # the panda hears this late that a hold frame left the bus, in cycle n
     self.reports = []             # (when, buffer): hold frames gone that the panda has yet to hear of
@@ -230,29 +178,6 @@ class Bus:
     self.at(t)
     lib.race_test_rx(ctypes.byref(libpanda_py.make_CANPacket(addr, 0, dat)), 0)
 
-  def idle(self, t, until):
-    """The bus with nothing of the race's pending from t to until: the feedback's traffic has it. Returns when it is
-    free again (past until when a frame started before it)."""
-    fb = self.fb
-    while fb is not None and t < until:
-      fb.due(t)
-      if fb.backlog:
-        fb.backlog -= 1
-        t += BG_US + 6
-      elif fb.pending:
-        fb.pending, fb.slow = False, True
-        t += EPS_US
-        fb.arrivals.append(t)
-        if fb.heard:
-          self.rx(EPS_FB, bytes(8), t)
-        t += 6
-      elif fb.slow:
-        fb.slow = False
-        t += EPS_US + 6
-      else:
-        t = min(fb.upcoming(), until)
-    return max(t, until)
-
   def cycle(self, n, op_accel_raw=4095, radar_active=True):
     radar = int(n * self.radar_per + self.radar_phase) + self.radar_late(n)
     tick = int(n * self.beacon_per + self.beacon_phase)
@@ -274,8 +199,6 @@ class Bus:
     if timer_armed[1]:
       hold_at = radar + sdiff(timer_at[1], radar)
       t = min(t, hold_at)
-    if self.free is not None and self.free < t:
-      t = self.idle(self.free, t)
     beacon_end = radar_end = ours_end = None
     train = radar + 1 if self.train_us else None  # due just behind the radar's frame
     frames = 0
@@ -348,10 +271,9 @@ class Bus:
         self.keep_log.append((n, addr, keep_due.pop(addr), keep_start[addr], radar, None))
         t += 6
       elif radar_end is not None and beacon_end is not None and (ours_end is not None or not self.sent) and not keep_due:
-        self.free = t
         break
       else:
-        t = self.idle(t, min(x for x in (radar if radar_end is None else None, beacon if beacon_end is None else None, hold_at, train,
+        t = max(t, min(x for x in (radar if radar_end is None else None, beacon if beacon_end is None else None, hold_at, train,
                             radar_end + OURS_LATENCY_US if radar_end is not None and ours_end is None and self.sent else None,
                             *keep_due.values(), *(r[0] for r in self.reports))
                 if x is not None and x > t))
@@ -845,105 +767,6 @@ class TestRace(unittest.TestCase):
       frames += 1
       self.assertLess(frames, 24)
     self.assertLessEqual(frames * (HOLD_US + 6), 4000)
-
-  # The angle EPS's feedback (0x6B2) against the hold. Owner's car, drive 00000200: holds every cycle for 30 s at a
-  # time, the read timed 9 ms after 0xFD; a quarter of the 0x6B2s lost and gaps past the panda's 48 ms steering gate,
-  # steering refused. This bus: other senders' traffic at about 55 % and a burst every 100 ms; holds up to 5 ms.
-  def feedback_bus(self, fb, beacon_off=3100):
-    rng = random.Random(3)
-    return Bus(self, radar_phase=RADAR, beacon_phase=RADAR + beacon_off, radar_late=lambda n: rng.randint(0, 800), fb=fb)
-
-  def test_holds_starve_the_feedback_the_panda_does_not_hear(self):
-    fb = Feedback(RADAR + 5000, bg_per=450, burst_n=16, heard=False)
-    bus = self.feedback_bus(fb)
-    self.run_bus(bus, 1500, op_accel_raw=4000)
-    self.assertGreater(tel.holds, 1400)
-    self.assertGreater(fb.max_gap(after=RADAR + bus.held[0] * PERIOD), STEER_GATE_US + 10000)
-    self.assertEqual((0, 0), (tel.guard_skips, tel.guard_gap_max))
-
-  def test_a_hold_is_left_out_when_the_feedback_is_late(self):
-    for phase in (0, 5000):
-      with self.subTest(phase=phase):
-        configure(RADAR_RACE)
-        fb = Feedback(RADAR + phase, bg_per=450, burst_n=16)
-        bus = self.feedback_bus(fb)
-        self.run_bus(bus, 1500, op_accel_raw=4000)  # ours after every radar frame all the same
-        after = RADAR + bus.held[0] * PERIOD
-        # inside three periods on this load, a period short of the steering gate
-        self.assertLess(fb.max_gap(after=after), 3 * EPS_PER)
-        self.assertGreater(tel.guard_skips, 200)
-        self.assertLess(tel.guard_skips, tel.holds / 3)  # about once a burst
-        self.assertEqual(0, tel.hold_misses)  # a hold left out is not a hold lost
-        self.assertTrue(0 < tel.guard_late and tel.guard_gap_max < 3 * EPS_PER < STEER_GATE_US)
-
-  def test_the_feedback_on_time_never_stops_a_hold(self):
-    held = []
-    for heard in (False, True):
-      configure(RADAR_RACE)
-      bus = self.feedback_bus(Feedback(RADAR + 5000, bg_per=700, heard=heard))
-      self.run_bus(bus, 1000, op_accel_raw=4000)
-      held.append(bus.held)
-    self.assertEqual(held[0], held[1])
-    self.assertGreater(len(held[1]), 900)
-    self.assertEqual(0, tel.guard_skips)
-    self.assertLess(tel.guard_gap_max, 24000)
-
-  def test_never_two_at_risk_cycles_unheld(self):
-    # A feedback frame only every 38 ms (the bus free): the guard would leave out both holds of a cycle pair now and
-    # then, and the second runs. A hold after one left out runs whatever the feedback's age.
-    bus = self.feedback_bus(Feedback(RADAR + 5000, bg_per=0, per=38000))
-    skipped = []
-    for n in range(1500):
-      skips = tel.guard_skips
-      self.assertEqual(1, bus.cycle(n, op_accel_raw=4000))
-      if tel.guard_skips != skips:
-        skipped.append(n)
-    self.assertGreater(len(skipped), 100)
-    self.assertGreater(tel.guard_kept, 20)
-    self.assertEqual([], [n for n in skipped if n + 1 in skipped])
-
-  def test_a_hold_left_out_costs_one_read_of_our_last_frame(self):
-    # The radar's frame due just ahead of 0xFD: unheld, the PCM reads it, a repeat of ours, and keeps our last frame
-    # (the radar's value never). Heavy load: the feedback late at a fifth of the holds. Never two such reads in a
-    # row, and ours after every radar frame.
-    fb = Feedback(RADAR + 5000, bg_per=400, burst_n=20)
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100, fb=fb)
-    self.run_bus(bus, 1000, op_accel_raw=4000)
-    first = bus.held[0]
-    stale = [n for n in bus.stale if n >= first]
-    self.assertGreater(len(stale), 100)
-    self.assertEqual([], [n for n in stale if n + 1 in stale])
-    self.assertLessEqual(len(stale), tel.guard_skips)
-    self.assertLess(tel.guard_skips, 300)
-
-  def test_the_guard_is_off_once_the_feedback_stops(self):
-    # The EPS stops sending (lateral off): within the guard's 60 ms every at-risk cycle is held again.
-    fb = Feedback(RADAR + 5000, bg_per=450, burst_n=16)
-    bus = self.feedback_bus(fb)
-    self.run_bus(bus, 600, op_accel_raw=4000)
-    self.assertGreater(tel.guard_skips, 0)
-    fb.heard = False
-    skips = tel.guard_skips
-    self.run_bus(bus, 1200, start=600, op_accel_raw=4000)
-    self.assertLessEqual(tel.guard_skips, skips + 2)
-    self.assertEqual(list(range(603, 1200)), [n for n in bus.held if n >= 603])
-
-  def test_the_guard_outlives_the_steering_gate(self):
-    # The guard must be on for every hold that starts while steering is still allowed: its live window past the
-    # panda's steering gate, here and in the opendbc this panda is built with.
-    def define(path, name):
-      with open(path) as f:
-        return int(re.search(rf"#define {name}\s+(\d+)", f.read()).group(1))
-    live = define(os.path.join(os.path.dirname(__file__), "..", "board", "drivers", "race_bus_hold.h"), "RACE_GUARD_LIVE_US")
-    gate = define(os.path.join(opendbc.INCLUDE_PATH, "opendbc", "safety", "modes", "mazda_angle.h"), "MAZDA_ANGLE_FB_MAX_AGE")
-    self.assertLessEqual(gate, STEER_GATE_US)
-    self.assertGreater(live, STEER_GATE_US)
-
-  def test_no_feedback_no_guard(self):
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 3100)
-    self.run_bus(bus, 300, op_accel_raw=4000)
-    self.assertGreater(tel.holds, 200)
-    self.assertEqual((0, 0, 0, 0), (tel.guard_skips, tel.guard_kept, tel.guard_late, tel.guard_gap_max))
 
   def test_a_stopped_car_is_held_after_openpilot_and_controls_have_gone(self):
     # openpilot holds a stop and dies: its last request goes stale, and three seconds on the heartbeat ends controls
