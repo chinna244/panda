@@ -192,7 +192,7 @@ class TestRacePcms(unittest.TestCase):
       held = set(bus.held)
       flips = {a: [n for n in order_flips(bus, a) if n >= warm] for a in (CRZ_EVENTS, DSC_BRAKE)}
       results.append({
-        "from": start, "to": end, "holds": tel.holds, "misses": tel.hold_misses,
+        "from": start, "to": end, "holds": tel.holds, "misses": tel.hold_misses, "over": tel.read_over,
         "stale": [n for n in bus.stale if n >= warm],
         # a flip a hold took part in (either cycle held), and the bus's own: frames this close go either way on the
         # car too, race or not (on real drives too, hundreds of times as the radar's frame passes 0x21F, with the
@@ -224,6 +224,7 @@ class TestRacePcms(unittest.TestCase):
     for r in results:
       self.assertLessEqual(len(r["stale"]), STALE_MAX, msg)
       self.assertLessEqual(r["misses"], max(3, MISS_SHARE * r["holds"]), msg)
+      self.assertEqual(300, r["over"], msg)  # a read on time is held for no longer than ever
 
   def check_held_back(self, path, kind, phase, name):
     """A kept frame held back by a hold in no more cycles than HELD_BACK_MAX allows (0 unless listed)."""

@@ -254,7 +254,8 @@ void race_reset(void) {
   race_hold_queued = 0U;
   race_hold_pause = 0U;
   race_errors_known = false;
-  race_error_age = RACE_ERROR_MEMORY;
+  race_error_age = RACE_ERROR_WINDOW;
+  race_error_n = 0U;
   race_guard_reset();
   race_keep_reset();
   EXIT_CRITICAL();

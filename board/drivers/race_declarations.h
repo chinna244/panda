@@ -73,7 +73,7 @@ typedef struct __attribute__((packed)) {
   // appended again: readers of 104 bytes stay right
   uint8_t cal_renew;       // echo frames from one renewal of the echoed value to the next, as measured
   uint8_t cal_runs;        // measurements ended under this mode, with an answer or without: one a stop
-  uint16_t cal_pad;
+  uint16_t read_over;      // how long after a timed read its hold ends, us: longer once the read was seen to come late (0: older firmware)
   // appended: what a drive did, for whoever asks whether a sender's frame got through (readers of 108 bytes stay right)
   uint32_t echo_frames;    // the receiver's echoes judged while racing,
   uint32_t echo_stale;     // and those that showed none of our last frames
