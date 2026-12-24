@@ -311,25 +311,91 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   race_telemetry.hold_due = race_hold_armed ? 1U : 0U;
 }
 
-// The hold: a hold frame in each hold buffer, so the rest are pending while one is on the bus
-// and the interrupt that queues it again may run that many frames late. race_tx_done queues each again until race_hold_until.
-static void race_hold_begin(const RaceSlot *slot, uint32_t now) {
-  CANPacket_t h;
-  race_hold_frame(slot, &h);
-  race_hold_sent = true;
-  race_hold_t0 = now;
-  race_hold_queued = 0U;
-  for (uint8_t i = 0U; i < RACE_HOLD_FRAMES; i++) {
-    if (race_hw_send(slot->bus, RACE_BUF_HOLD + i, &h, false)) {
-      race_hold_queued += 1U;
+// ---- the feedback guard
+// The Mazda angle EPS's feedback (0x6B2, opendbc safety mazda_angle.h MAZDA_ANGLE_FB) is the lowest-priority frame on
+// the slot's bus. The EPS sends it every 12 ms from one mailbox and drops a new one while the last is still there, and
+// the panda refuses a steering frame once the last 0x6B2 it has is 48 ms old. A hold keeps it off the bus with every
+// frame above the sender's, and what queued behind the hold goes first after it, so a 0x6B2 caught by a hold waits
+// out the hold and that backlog. Owner's car, drives 000001fe and 00000200: every 10 s with holds running lost 0x6B2s
+// (a quarter of them under 4.5 ms holds every cycle, the counter continuous: each one dropped because the one before
+// was still waiting), none without, and the feedback went 40-50 ms without a frame, which ends steering.
+// So a hold that would still run RACE_GUARD_HOLD_END_US after the last 0x6B2 is left out: the next one then has the
+// bus well inside the steering gate. A hold that starts before the next 0x6B2 is due ends within 17 ms of the last
+// and always runs; one that finds a 0x6B2 still waiting behind the last hold's backlog may not. The sender's frame of
+// that cycle goes unheld: the receiver reads it as a repeat of ours and keeps our last frame for that one read, never
+// the sender's value (our frame still goes out after it; decoded for the PX2G PCM). Never two at-risk cycles in a
+// row: a hold after one left out runs whatever the feedback's age.
+// The measurement's holds (race_cal.h) are its own and always run. Nothing changes for a car without the frame, nor
+// while the EPS sends none (not steering): the guard needs one within the last RACE_GUARD_LIVE_US. That stays above
+// the steering gate, so the guard is on for every hold that starts while steering is still allowed; below it, a 0x6B2
+// gap between the two would turn the guard off and let holds run while steering still rests on the last frame.
+#define RACE_GUARD_ADDR 0x6B2U
+#define RACE_GUARD_HOLD_END_US 20000  // a hold must end within this of the last feedback frame
+#define RACE_GUARD_LIVE_US 60000      // five periods, past the 48 ms steering gate: the feedback has stopped, the guard is off
+#define RACE_GUARD_LATE_US 24000      // a feedback frame this long after the one before is late (two periods)
+#define RACE_GUARD_STREAM_US 100000   // a longer gap is the stream stopping, not a gap in it
+static bool race_guard_seen = false;     // a feedback frame has come under this mode
+static uint32_t race_guard_last = 0U;    // the last one's end on the bus
+static bool race_guard_skipped = false;  // the last at-risk cycle went unheld
+
+static void race_guard_reset(void) {
+  race_guard_seen = false;
+  race_guard_last = 0U;
+  race_guard_skipped = false;
+}
+
+// A feedback frame (now: its end).
+static void race_guard_rx(uint32_t now) {
+  if (race_guard_seen) {
+    int32_t gap = race_diff(now, race_guard_last);
+    if ((gap > 0) && (gap < (int32_t)RACE_GUARD_STREAM_US)) {
+      if (gap > (int32_t)RACE_GUARD_LATE_US) {
+        race_telemetry.guard_late = race_count16(race_telemetry.guard_late);
+      }
+      race_telemetry.guard_gap_max = (uint16_t)MAX((uint32_t)gap, (uint32_t)race_telemetry.guard_gap_max);
     }
   }
-  race_telemetry.holds += 1U;
-  if (race_hold_cut) {
-    race_telemetry.hold_cut = race_count16(race_telemetry.hold_cut);
+  race_guard_last = now;
+  race_guard_seen = true;
+}
+
+// Whether the hold starting now would keep the feedback off the bus too long: it ends past RACE_GUARD_HOLD_END_US
+// after the last feedback frame, while that frame is recent enough that the EPS is still sending.
+static bool race_guard_blocks(uint32_t now) {
+  bool live = race_guard_seen && (race_diff(now, race_guard_last) < (int32_t)RACE_GUARD_LIVE_US);
+  return live && !race_cal_active && (race_diff(race_hold_until, race_guard_last) >= (int32_t)RACE_GUARD_HOLD_END_US);
+}
+
+// The hold: a hold frame in each hold buffer, so the rest are pending while one is on the bus
+// and the interrupt that queues it again may run that many frames late. race_tx_done queues each again until race_hold_until.
+// Left out instead when the feedback guard says so (above).
+static void race_hold_begin(const RaceSlot *slot, uint32_t now) {
+  bool skip = race_guard_blocks(now);
+  if (skip && race_guard_skipped) {
+    skip = false;  // the at-risk cycle before went unheld: never two in a row
+    race_telemetry.guard_kept = race_count16(race_telemetry.guard_kept);
   }
-  race_telemetry.hold_frames += race_hold_queued;
-  race_telemetry.hold_t0 = race_hold_t0;
+  race_guard_skipped = skip;
+  if (skip) {
+    race_telemetry.guard_skips = race_count16(race_telemetry.guard_skips);
+  } else {
+    CANPacket_t h;
+    race_hold_frame(slot, &h);
+    race_hold_sent = true;
+    race_hold_t0 = now;
+    race_hold_queued = 0U;
+    for (uint8_t i = 0U; i < RACE_HOLD_FRAMES; i++) {
+      if (race_hw_send(slot->bus, RACE_BUF_HOLD + i, &h, false)) {
+        race_hold_queued += 1U;
+      }
+    }
+    race_telemetry.holds += 1U;
+    if (race_hold_cut) {
+      race_telemetry.hold_cut = race_count16(race_telemetry.hold_cut);
+    }
+    race_telemetry.hold_frames += race_hold_queued;
+    race_telemetry.hold_t0 = race_hold_t0;
+  }
 }
 
 // The hold's timer. With a kept frame still to come it waits for that frame (race_keep_rx) until race_hold_latest.
@@ -419,7 +485,7 @@ static void race_hold_drop(const RaceSlot *slot) {
 
 // A hold frame left the bus: queued again until race_hold_until. The first to leave after that takes the others with
 // it. They are pending behind it, and sent one after another they kept the bus RACE_HOLD_FRAMES - 1 frames past the
-// end every plan counts on (race_keep_plan, the longest hold): 1 ms more of a hold timed to a read,
+// end every plan counts on (race_keep_plan, race_guard_blocks, the longest hold): 1 ms more of a hold timed to a read,
 // which nothing but the sender's own frame ends, with the receiver's frames and the sender's waiting behind it.
 static void race_hold_requeue(uint8_t buf, uint32_t now) {
   const RaceSlot *slot = race_cur_slot;

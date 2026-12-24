@@ -83,7 +83,11 @@ typedef struct __attribute__((packed)) {
   uint16_t hold_lead;      // us ahead of the sender's earliest start the last hold was planned to start
   uint16_t hold_span_max;  // the longest hold planned, us
   uint16_t hold_far;       // hold_misses where the sender's frame started further ahead of the beacon than a hold is for (hold_gap_us)
-  uint16_t guard_pad[4];   // 0: counted a guard for the angle EPS's 0x6B2 until 2026-12-21. The parts after keep their place
+  // appended: the feedback guard (race_bus_hold.h; readers of 132 bytes stay right)
+  uint16_t guard_skips;    // holds left out so the angle EPS's feedback could get through
+  uint16_t guard_kept;     // holds the guard wanted left out but ran: the at-risk cycle before went unheld
+  uint16_t guard_late;     // feedback frames more than RACE_GUARD_LATE_US after the one before
+  uint16_t guard_gap_max;  // the longest gap between two feedback frames, us (a stream stopped for longer is not one)
   // appended, so readers of the 140 bytes before stay right: frames a hold keeps in their place (slot keep_addrs)
   uint16_t keep_waits;     // holds started once the kept frames due ahead of them had gone out, not on the timer
   uint16_t keep_late;      // holds started at the latest with a kept frame still to come
