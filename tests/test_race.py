@@ -59,8 +59,6 @@ for name, argtypes, restype in (
   ("race_test_set_state", [ctypes.c_bool, ctypes.c_bool], None),
   ("race_test_reset", [], None),
   ("race_timer_hold", [], None),
-  ("race_probe_set", [ctypes.c_uint32, ctypes.c_uint8], None),
-  ("race_probe_skip", [ctypes.c_uint32], None),
 ):
   getattr(lib, name).argtypes = argtypes
   getattr(lib, name).restype = restype
@@ -82,7 +80,7 @@ class Telemetry(ctypes.LittleEndianStructure):
              [(n, ctypes.c_uint8) for n in ("cal_state", "cal_source", "cal_why", "cal_tries")] + \
              [("cal_lo", ctypes.c_uint32), ("cal_width", ctypes.c_uint32), ("cal_steps", ctypes.c_uint16),
               ("cal_lag", ctypes.c_uint8), ("cal_seen", ctypes.c_uint8), ("cal_renew", ctypes.c_uint8),
-              ("cal_runs", ctypes.c_uint8), ("cal_pad", ctypes.c_uint16), ("echo_frames", ctypes.c_uint32),
+              ("cal_runs", ctypes.c_uint8), ("read_over", ctypes.c_uint16), ("echo_frames", ctypes.c_uint32),
               ("echo_stale", ctypes.c_uint32)] + \
              [(n, ctypes.c_uint16) for n in ("hold_slips", "sender_early", "sender_jitter", "gap_max", "hold_cut",
                                                      "hold_lead", "hold_span_max", "hold_far", "guard_skips", "guard_kept",
@@ -173,7 +171,7 @@ class Bus:
 
   def __init__(self, test, radar_phase, beacon_phase, radar_per=PERIOD, beacon_per=PERIOD, beacon_late=lambda n: 0, train_us=0,
                read_us=READ_US, radar_late=lambda n: 0, irq_late=lambda n: 0, fb=None, keep_us=None, dsc_us=None, keep_jitter=0,
-               keep_late=None, dsc_late=None):
+               keep_late=None, dsc_late=None, read_late=lambda n: 0, takes_repeats=False):
     self.fb = fb
     # keep_us: the PCM's CRZ_EVENTS goes on the bus, due this long after 0xFD's tick (its next 5 ms transmit tick), and
     # carries the echo; dsc_us: the DSC's 0x21E is due this long after the tick. Both wait for anything with a lower
@@ -190,7 +188,9 @@ class Bus:
     self.irq_late = irq_late      # the panda hears this late that a hold frame left the bus, in cycle n
     self.reports = []             # (when, buffer): hold frames gone that the panda has yet to hear of
     self.train_us = train_us
-    self.read_us = read_us  # the PCM's read, after 0xFD's tick
+    self.read_us = read_us  # the PCM's read, after 0xFD's tick,
+    self.read_late = read_late  # and this much later in cycle n
+    self.takes_repeats = takes_repeats  # it acts on a repeated counter: the radar's frame, read, is the radar's accel
     self.ours_raw = None    # the accel in our last frame,
     self.taken = 4095       # the one the PCM has,
     self.echoes = []        # and the ones its CRZ_EVENTS has still to report
@@ -361,8 +361,11 @@ class Bus:
       self.hold_frames.append(frames)
     read = tick + self.read_us
     read += PERIOD * round((radar - read) / PERIOD)  # the read nearest this cycle's frames
+    read += self.read_late(n)
     if self.sent and radar_end <= read < ours_end:
-      self.stale.append(n)  # the radar's frame, a repeat: the PCM keeps what it has
+      self.stale.append(n)  # the radar's frame, a repeat: the PCM keeps what it has, or takes it
+      if self.takes_repeats:
+        self.taken = 4095
     elif self.sent:
       self.taken = self.ours_raw if ours_end <= read else (self.last_raw if self.last_raw is not None else self.taken)
     # CRZ_EVENTS byte 3: the accel the PCM has, 1/31.75 m/s2 from -4
@@ -609,16 +612,12 @@ class TestRace(unittest.TestCase):
     self.assertGreater(tel.holds - held, 350)
     self.assertEqual([], [n for n in bus.stale if n >= 9300])
 
-  def test_probe_overrides_need_the_probe_slot(self):
+  def test_only_the_probe_slot_races_without_the_hold(self):
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
-    lib.race_probe_set(0, 1)  # never hold: refused without RACE_PROBE
     self.run_bus(bus, 100)
     self.assertGreater(tel.holds, 0)
     self.assertEqual(0, tel.probe)
-
-  def test_probe_can_switch_the_hold_off(self):
     configure(RADAR_RACE | RACE_PROBE, allowed=False, moving=False)
-    lib.race_probe_set(0, 1)
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
     self.run_bus(bus, 100, op_accel_raw=4095 + 300, radar_active=False)  # parked, radar's ACC off
     self.assertEqual(1, tel.probe)
@@ -640,18 +639,27 @@ class TestRace(unittest.TestCase):
 
   def test_one_bus_error_alone_leaves_the_holds_on(self):
     # an error now and then is a car's bus as it is: even 0.5 s unheld loses the race with the radar on the read.
-    # Two within 30 s is trouble.
+    # Two a second apart too (tester e35248afdcdb8f0f, drive 000000bd: two in 30 s paused the holds and ended cruise);
+    # three within a second is trouble, all at once or not.
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
     self.run_bus(bus, 100)
     holds = tel.holds
     hw_errors.value += 1
-    self.run_bus(bus, 130, start=100)
+    self.run_bus(bus, 160, start=100)
     self.assertEqual(0, tel.hold_paused)
-    self.assertGreaterEqual(tel.holds, holds + 29)
-    hw_errors.value += 1
-    self.run_bus(bus, 300, start=130)
-    self.assertEqual(1, tel.hold_paused)
-    self.run_bus(bus, 400, start=300)
+    self.assertGreaterEqual(tel.holds, holds + 59)
+    for n in range(160, 600, 55):
+      hw_errors.value += 2
+      self.run_bus(bus, n + 55, start=n)
+      self.assertEqual(0, tel.hold_paused)
+    n += 55
+    self.assertGreaterEqual(tel.holds, holds + n - 101)
+    for more in range(3):
+      hw_errors.value += 1
+      self.run_bus(bus, n + 10, start=n)
+      n += 10
+      self.assertEqual(int(more == 2), tel.hold_paused)
+    self.run_bus(bus, n + 260, start=n)
     self.assertEqual(0, tel.hold_paused)
 
   def test_one_bus_error_with_the_radar_on_a_timed_read_loses_nothing(self):
@@ -669,12 +677,72 @@ class TestRace(unittest.TestCase):
     self.assertEqual(stale, len(bus.stale))
     self.assertEqual(list(range(400, 500)), bus.held[-100:])
 
+  # The SHBT-188K2-F's read: measured 13.8 ms after 0xFD on tester e35248afdcdb8f0f's drives, and up to 1.1 ms later
+  # than that on some cycles, as its 4 ms task slips. It acts on a repeated counter, so one read of the radar's frame is
+  # the radar's accel. With that frame starting 0.5 to 1.1 ms after the measured read about one read in 40 took it
+  SHBT_READ, SHBT_HALF = 13800, 200
+
+  def shbt(self, start, late=0.08, drift=1.0, **kw):
+    """The radar's frame starting this long after the read and drifting on, the read measured and seeded."""
+    configure(RADAR_RACE)
+    rng = random.Random(5)
+    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR - start - self.SHBT_READ, radar_per=PERIOD + drift, read_us=self.SHBT_READ,
+              read_late=lambda n: rng.uniform(0, 1100) if rng.random() < late else 0, takes_repeats=True, **kw)
+    lib.race_cal_seed(self.SHBT_READ, 1, self.SHBT_HALF)
+    return bus
+
+  def test_a_read_that_comes_late_is_held_for_from_the_first_one_lost(self):
+    bus = self.shbt(start=300)
+    seen = None
+    for n in range(1500):  # to 1.8 ms after the read: past where a late one reaches
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+      if seen is None and tel.read_over == 1200:
+        seen = n
+    # none is lost once the echo has told of one: five of the radar's echoes in a second end cruise
+    self.assertIsNotNone(seen)
+    self.assertEqual([], [n for n in bus.stale if n > seen])
+    self.assertLess(tel.echo_stale, 5)
+    # and it lasts: the radar's frame back there later loses nothing, nor on its way there
+    bus.radar_phase -= 1500 + 3500
+    for n in range(1500, 6500):
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertEqual([], [n for n in bus.stale if n > 1530])
+    # no hold is longer than one could be before: with the radar's frame due over 3 ms ahead of the read it starts late, and
+    # that frame then goes first with ours behind it, well ahead of the read
+    self.assertLessEqual(tel.hold_misses, tel.hold_cut + 1)
+    self.assertLessEqual(tel.hold_span_max, 4000 + max(tel.sender_early, tel.sender_jitter))
+
+  def test_a_read_on_time_is_held_for_no_longer(self):
+    # the same crossing, the read never late: nothing lost, and the hold as short as ever
+    bus = self.shbt(start=-3000, late=0)
+    for n in range(5000):
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertEqual(([], 300), ([n for n in bus.stale if n > 30], tel.read_over))
+    # nor for what a race loses for another reason: no holds (a burst of bus errors) with the radar's frame on the read
+    bus = self.shbt(start=-300, late=0, drift=0)
+    for n in range(600):
+      if n == 300:
+        hw_errors.value += 3
+      self.assertEqual(1, bus.cycle(n, op_accel_raw=ramp(n)))
+    self.assertGreater(tel.echo_stale, 100)
+    self.assertEqual(300, tel.read_over)
+
+  def test_a_mode_change_forgets_a_late_read(self):
+    bus = self.shbt(start=700, drift=0)
+    for n in range(300):
+      bus.cycle(n, op_accel_raw=ramp(n))
+    self.assertEqual(1200, tel.read_over)
+    bus = self.shbt(start=3000, late=0, drift=0)
+    for n in range(100):
+      bus.cycle(n, op_accel_raw=ramp(n))
+    self.assertEqual(300, tel.read_over)
+
   def test_the_error_pause_runs_out_while_the_race_is_idle(self):
     # Errors at a stop, then cruise off for a while: the holds are back as soon as it engages again
     # (tester e35248afdcdb8f0f, drive 0000009f: the pause had waited for the race and the radar took the PCM).
     bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + RADAR_US + 100)
     self.run_bus(bus, 100)
-    hw_errors.value += 2
+    hw_errors.value += 3
     self.run_bus(bus, 110, start=100)
     self.assertEqual(1, tel.hold_paused)
     for n in range(110, 1800):  # 34 s without a race: openpilot sends nothing
@@ -683,7 +751,7 @@ class TestRace(unittest.TestCase):
     holds = tel.holds
     self.run_bus(bus, 1900, start=1800)
     self.assertGreater(tel.holds, holds + 80)
-    # and one error now is alone: the two at the stop are over 30 s back
+    # and one error now is alone: the three at the stop are long past
     hw_errors.value += 1
     self.run_bus(bus, 1905, start=1900)
     self.assertEqual(0, tel.hold_paused)
@@ -715,7 +783,7 @@ class TestRace(unittest.TestCase):
     self.run_bus(bus, 200, op_accel_raw=4000)
     self.assertEqual((1, 0), (tel.hold_misses, tel.hold_slips))
     self.assertGreater(tel.sender_early, 20)
-    hw_errors.value += 2  # no holds for 5 s: the prediction rests on the late starts again
+    hw_errors.value += 3  # no holds for 5 s: the prediction rests on the late starts again
     self.run_bus(bus, 700, start=200, op_accel_raw=4000)
     self.assertGreater(tel.sender_jitter, 200)
     self.assertEqual((1, 0), (tel.hold_misses, tel.hold_slips))
@@ -901,23 +969,6 @@ class TestRace(unittest.TestCase):
     for n in range(200):
       self.assertEqual(0, bus.cycle(n, op_accel_raw=4096))
 
-  def test_probe_skips_a_fire(self):
-    configure(RADAR_RACE | RACE_PROBE, allowed=False, moving=False)
-    lib.race_probe_set(0, 1)
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
-    sent = []
-    for n in range(40):
-      if n == 20:
-        lib.race_probe_skip(1)
-      sent.append(bus.cycle(n, op_accel_raw=4095 + 300, radar_active=False))
-    self.assertEqual([1] * 20 + [0] + [1] * 19, sent)
-
-  def test_probe_skip_needs_the_probe(self):
-    bus = Bus(self, radar_phase=RADAR, beacon_phase=RADAR + 10000)
-    self.run_bus(bus, 10)
-    lib.race_probe_skip(5)
-    self.run_bus(bus, 20, start=10)
-
 
 RACE_BUF_SHADOW = 5
 SHADOW_MAX_AGE_US = 250_000
@@ -931,9 +982,13 @@ def crz_ctrl(lead_distance, base="0801a20000001000"):
   return bytes(d)
 
 
+# fork: the copy carries openpilot's white wheel (byte 4 0x20) and nothing of its lead
+COPY = crz_ctrl(0, "0801a20020001000")
+
+
 class TestShadow(unittest.TestCase):
   """The shadow slot on Mazda's CRZ_CTRL: openpilot's frame is kept, and each of the radar's frames
-  is followed by a copy carrying openpilot's lead, out of its own dedicated buffer. Which copy is
+  is followed by a copy carrying openpilot's white wheel, out of its own dedicated buffer. Which copy is
   built is the mode's (opendbc test_mazda.py); these test the plumbing."""
 
   def setUp(self):
@@ -953,8 +1008,9 @@ class TestShadow(unittest.TestCase):
       while lib.can_pop(q, ctypes.byref(CANPacket())):
         pass
 
-  def ask(self, lead_distance):
-    lib.can_send(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(lead_distance, "0000000000000000"))), 0, False)
+  def ask(self, white=True):
+    # with a lead in it, which the copy must not take
+    lib.can_send(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(2, "0000000020000000" if white else "0000000000000000"))), 0, False)
 
   def radar(self, lead_distance, addr=CRZ_CTRL, bus=0):
     """The radar's frame on the bus; the copy the panda sent after it, or None. The copy then leaves the bus."""
@@ -969,24 +1025,24 @@ class TestShadow(unittest.TestCase):
     return bytes(f.data)
 
   def test_openpilots_frame_is_kept_not_queued(self):
-    self.ask(2)
+    self.ask()
     self.assertFalse(lib.can_pop(lib.tx1_q, ctypes.byref(CANPacket())))
 
-  def test_the_radars_frame_is_followed_by_openpilots_lead(self):
-    self.ask(2)
-    self.assertEqual(crz_ctrl(2), self.radar(0))
-    self.assertEqual(crz_ctrl(2), self.radar(0))  # every one of them
+  def test_the_radars_frame_is_followed_by_openpilots_white_wheel(self):
+    self.ask()
+    self.assertEqual(COPY, self.radar(0))
+    self.assertEqual(COPY, self.radar(0))  # every one of them
 
   def test_nothing_without_openpilots_frame(self):
     self.assertIsNone(self.radar(0))
 
   def test_only_the_slots_frame_on_its_bus(self):
-    self.ask(2)
+    self.ask()
     self.assertIsNone(self.radar(0, addr=CRZ_INFO))
     self.assertIsNone(self.radar(0, bus=2))
 
   def test_a_pending_copy_is_not_replaced(self):
-    self.ask(2)
+    self.ask()
     n = hw_log_n.value
     lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
     lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
@@ -995,12 +1051,12 @@ class TestShadow(unittest.TestCase):
 
   def test_the_copys_time_behind_the_radars_frame_is_counted(self):
     # how long each cycle the radar's frame is the newest CRZ_CTRL on the bus: until ours has left it
-    self.ask(2)
+    self.ask()
     for after in (300, 450, 1001, 2500, 1900):
       timer.value += 20_000
       lib.shadow_test_rx(ctypes.byref(libpanda_py.make_CANPacket(CRZ_CTRL, 0, crz_ctrl(0))), 0)
       lib.race_test_tx_done(RACE_BUF_SHADOW, timer.value + after)
-      self.ask(2)
+      self.ask()
     self.assertEqual((5, 300 + 450 + 1001 + 2500 + 1900, 3, 1, 2500, 0),
                      (tel.shadow_sent, tel.shadow_us, tel.shadow_1ms, tel.shadow_2ms, tel.shadow_max, tel.shadow_lost))
     # one still pending at the radar's next frame: that cycle has no copy, and the late one counts from its own frame
@@ -1012,7 +1068,7 @@ class TestShadow(unittest.TestCase):
     lib.race_test_tx_done(RACE_BUF_SHADOW, first + 20_400)
     self.assertEqual((6, 1, 20_400), (tel.shadow_sent, tel.shadow_lost, tel.shadow_max))
     # a copy that was never built is none: nothing counted when the radar agrees
-    self.ask(0)
+    self.ask(white=False)
     timer.value += 20_000
     self.assertIsNone(self.radar(0))
     self.assertEqual(6, tel.shadow_sent)
@@ -1021,28 +1077,28 @@ class TestShadow(unittest.TestCase):
     self.assertEqual((0, 0, 0, 0), (tel.shadow_sent, tel.shadow_us, tel.shadow_max, tel.shadow_lost))
 
   def test_the_copy_leaves_the_race_buffers_alone(self):
-    self.ask(2)
+    self.ask()
     self.radar(0)  # checks the copy's buffer
     self.assertEqual(0, hw_pending.value)
 
   def test_a_stale_frame_is_forgotten_for_good(self):
-    self.ask(2)
+    self.ask()
     timer.value += SHADOW_MAX_AGE_US - 1
-    self.assertEqual(crz_ctrl(2), self.radar(0))
+    self.assertEqual(COPY, self.radar(0))
     timer.value += 1
     self.assertIsNone(self.radar(0))
     timer.value += (1 << 32) - SHADOW_MAX_AGE_US  # the timer wraps back to openpilot's frame
     self.assertIsNone(self.radar(0))
-    self.ask(2)
-    self.assertEqual(crz_ctrl(2), self.radar(0))
+    self.ask()
+    self.assertEqual(COPY, self.radar(0))
 
   def test_a_mode_change_forgets_the_frame(self):
-    self.ask(2)
+    self.ask()
     self.configure(RADAR_RACE)
     self.assertIsNone(self.radar(0))
 
   def test_leaving_the_race_forgets_the_frame(self):
-    self.ask(2)
+    self.ask()
     self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, 0))
     self.assertIsNone(self.radar(0))
     self.assertEqual(0, lib.set_safety_hooks(CarParams.SafetyModel.mazda, RADAR_RACE))
@@ -1051,7 +1107,7 @@ class TestShadow(unittest.TestCase):
 
   def test_no_slot_without_the_race(self):
     self.configure(0)
-    self.ask(2)  # not in the stock tx list: blocked
+    self.ask()  # not in the stock tx list: blocked
     self.assertFalse(lib.can_pop(lib.tx1_q, ctypes.byref(CANPacket())))
     self.assertIsNone(self.radar(0))
 

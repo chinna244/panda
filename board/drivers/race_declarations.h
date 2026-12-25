@@ -27,8 +27,6 @@ uint32_t race_hw_errors(uint8_t bus);  // bus errors counted so far
 void race_timer_fire(void);
 void race_timer_hold(void);
 void race_tx_done(uint8_t buf, uint32_t now);
-void race_probe_set(uint32_t delay_us, uint8_t hold_mode);
-void race_probe_skip(uint32_t fires);
 void race_reset(void);
 void race_cal_seed(uint32_t phase_us, uint8_t kind, uint32_t half_us);
 uint32_t race_comms(uint8_t request, uint16_t param1, uint16_t param2, uint8_t *resp);
@@ -73,7 +71,7 @@ typedef struct __attribute__((packed)) {
   // appended again: readers of 104 bytes stay right
   uint8_t cal_renew;       // echo frames from one renewal of the echoed value to the next, as measured
   uint8_t cal_runs;        // measurements ended under this mode, with an answer or without: one a stop
-  uint16_t cal_pad;
+  uint16_t read_over;      // how long after a timed read its hold ends, us: longer once the read was seen to come late (0: older firmware)
   // appended: what a drive did, for whoever asks whether a sender's frame got through (readers of 108 bytes stay right)
   uint32_t echo_frames;    // the receiver's echoes judged while racing,
   uint32_t echo_stale;     // and those that showed none of our last frames

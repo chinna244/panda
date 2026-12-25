@@ -27,13 +27,12 @@
 // Files: this one holds openpilot's frame and fires the race frame (racing, below); race_timing.h
 // measures frames and tracks schedules; race_bus_hold.h is the arbitration hold, and the guard that leaves one
 // out for the angle EPS's feedback; race_shadow.h the shadow slot; race_cal.h measures the receiver's read before
-// the race is used, and race_read.h finds it from a race being lost; race_probe.h the bench calibration and the
-// USB requests; race_hw.h the FDCAN side; race_declarations.h what they share.
+// the race is used, and race_read.h finds it from a race being lost; race_hw.h the
+// FDCAN side; race_declarations.h what they share.
 
 #include "board/drivers/drivers.h"
 #include "board/drivers/race_declarations.h"
 #include "board/drivers/race_timing.h"
-#include "board/drivers/race_probe.h"
 #include "board/drivers/race_bus_hold.h"
 #include "board/drivers/race_read.h"
 #include "board/drivers/race_cal.h"
@@ -103,11 +102,7 @@ static void race_fire(const RaceSlot *slot, const CANPacket_t *stock, uint32_t n
       op_age = slot->max_age_us;
     }
   }
-  bool skip = race_probe.active && (race_probe.skip > 0U);
-  if (skip) {
-    race_probe.skip -= 1U;
-  }
-  if (race_op_held && (race_live || !race_op_stale) && !skip) {
+  if (race_op_held && (race_live || !race_op_stale)) {
     CANPacket_t out = *stock;
     mpu_safety_open();
     built = safety_race_build(stock, &race_op, op_age, &out);
@@ -156,7 +151,7 @@ void race_tx_done(uint8_t buf, uint32_t now) {
     if (race_live && !race_fire_cal && (race_telemetry.gap_us < 0xFFFFU) && (race_telemetry.gap_us > race_telemetry.gap_max)) {
       race_telemetry.gap_max = (uint16_t)race_telemetry.gap_us;
     }
-    if (race_live && !race_fire_cal && !race_fire_held && !race_probe.active && (race_cur_slot != NULL) &&
+    if (race_live && !race_fire_cal && !race_fire_held && (race_cur_slot != NULL) && !race_cur_slot->probe &&
         (race_cur_slot->period_us != 0U)) {
       race_gap_count(race_cur_slot, race_telemetry.gap_us);
     }
@@ -228,14 +223,11 @@ static void race_rx_sender(const RaceSlot *slot, const CANPacket_t *rx, uint8_t 
   }
 }
 
-// set_safety_mode: back to power-up, so nothing learned or held under the old mode carries over
-// (the calibration tool sets its overrides after the mode).
+// set_safety_mode: back to power-up, so nothing learned or held under the old mode carries over.
 void race_reset(void) {
   race_fire_cal = false;
   race_fire_held = false;
   ENTER_CRITICAL();
-  race_probe.active = false;
-  race_probe.skip = 0U;
   (void)memset(&race_sender, 0, sizeof(race_sender));
   (void)memset(&race_beacon, 0, sizeof(race_beacon));
   (void)memset(&race_telemetry, 0, sizeof(race_telemetry));
@@ -254,7 +246,8 @@ void race_reset(void) {
   race_hold_queued = 0U;
   race_hold_pause = 0U;
   race_errors_known = false;
-  race_error_age = RACE_ERROR_MEMORY;
+  race_error_age = RACE_ERROR_WINDOW;
+  race_error_n = 0U;
   race_guard_reset();
   race_keep_reset();
   EXIT_CRITICAL();
@@ -265,10 +258,7 @@ static void race_rx(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_num
   race_cur_slot = slot;
   if (slot != NULL) {
     uint32_t now = microsecond_timer_get();
-    if (!slot->probe) {
-      race_probe.active = false;
-    }
-    race_telemetry.probe = race_probe.active ? 1U : 0U;
+    race_telemetry.probe = slot->probe ? 1U : 0U;
     for (uint8_t k = 0U; (slot->period_us != 0U) && (k < RACE_KEEPS); k++) {
       if (race_is(slot, rx, bus_number, slot->keep_addrs[k])) {
         race_keep_rx(slot, k, now - race_frame_us(rx, bus_number), now);  // and on: one may be the echo too
@@ -298,6 +288,25 @@ static void race_rx(const RaceSlot *slot, const CANPacket_t *rx, uint8_t bus_num
     race_hold_armed = false;
     race_fire_pending = false;
   }
+}
+
+// The race's USB control requests (main_comms.h); returns the response length.
+//   0xa9: telemetry, from byte param1
+//   0xad: the receiver's read as measured on an earlier drive: param1 us after the beacon; param2's low byte its
+//         kind (RACE_READ_*), the high byte how far either side it may be, in 8 us
+uint32_t race_comms(uint8_t request, uint16_t param1, uint16_t param2, uint8_t *resp) {
+  uint32_t resp_len = 0U;
+  if (request == 0xa9U) {
+    if (param1 < sizeof(race_telemetry)) {
+      resp_len = MIN(sizeof(race_telemetry) - param1, USBPACKET_MAX_SIZE);
+      (void)memcpy(resp, &((uint8_t *)&race_telemetry)[param1], resp_len);
+    }
+  } else if (request == 0xadU) {
+    race_cal_seed(param1, (uint8_t)(param2 & 0xFFU), ((uint32_t)param2 >> 8U) * 8U);
+  } else {
+    // not the race's
+  }
+  return resp_len;
 }
 
 #endif  // BOARD_DRIVERS_RACE_H

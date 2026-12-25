@@ -79,9 +79,14 @@ static void BDMA_Channel0_IRQ_Handler(void) {
 
   // wait until we're done playing the current buf
   for (uint32_t timeout_counter = 100000U; timeout_counter > 0U; timeout_counter--){
+    uint32_t playback_left = DMA1_Stream1->NDTR;  // read before CT, so a swap in between ends the wait
     uint8_t playing_buf = (DMA1_Stream1->CR & DMA_SxCR_CT) >> DMA_SxCR_CT_Pos;
     if ((playing_buf != playback_buf) || ((DMA1_Stream1->CR & DMA_SxCR_EN) == 0U)) {
       break;
+    }
+    // it only just started: we missed an interrupt, and waiting it out would take all the CPU on every one after
+    if (playback_left > (SOUND_TX_BUF_SIZE / 2U)) {
+      playback_buf = 1U - playback_buf;
     }
   }
 

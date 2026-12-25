@@ -1002,6 +1002,67 @@ class TestRaceCal(unittest.TestCase):
           self.assert_timed(read)
         self.assertEqual(0, self.race(car))
 
+  # The tester's SHBT-188K2-F reads 13.8 ms after 0xFD, on none of the slot's reads. With the radar's frame this long ahead
+  # of 0xFD at a stop and drifting 1 us a cycle, its next one comes where ours would have to go to bound that read: the
+  # bounds stay too wide, the slot's read 2.2 ms on is in them, and that is the answer
+  SHBT_READ, SHBT_GUESS_AT, SLOT_READ = -6200, 4800, 15984
+
+  def park(self, car, ahead):
+    """The next stop, the radar's frame this long ahead of 0xFD as it is measured."""
+    car.drift(round(car.tick - car.radar_due - ahead) % PERIOD + 120)
+
+  def assert_guess(self, pending):
+    self.assertEqual((DONE, READ_TIMED + 1, self.SLOT_READ - 300, 600, pending),
+                     (tel.cal_state, tel.cal_answer, tel.cal_lo, tel.cal_width, tel.cal_pending))
+
+  def test_a_guess_never_moves_the_hold_off_a_read_that_was_bounded(self):
+    # drives 000000b7, ba and bc: the read measured right, then the guess, and the race lost to the radar
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 9000, read=self.SHBT_READ, beacon_per=PERIOD + 1)
+    self.measure(car)
+    self.assert_timed(self.SHBT_READ, within=250)
+    bounded = tel.read_phase
+    for stop in range(2):  # nor do two of them: each is the slot's read by its own making
+      self.park(car, self.SHBT_GUESS_AT)
+      self.measure(car)
+      self.assert_guess(pending=1)
+      self.assertEqual((MEASURED, READ_TIMED, bounded), (tel.cal_source, tel.read, tel.read_phase), stop)
+    for ahead in range(0, PERIOD, 2000):  # and the race is held for the read, wherever the radar's frame is
+      self.park(car, ahead)
+      self.assertEqual(0, self.race(car, 200), ahead)
+
+  def test_the_first_bounded_read_replaces_a_guess(self):
+    # drive 000000b7: the first stop, with nothing handed over, gave the guess, and the second's answer waited for a third
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + self.SHBT_GUESS_AT, read=self.SHBT_READ, beacon_per=PERIOD + 1)
+    self.measure(car)
+    self.assert_guess(pending=0)
+    self.assertEqual((MEASURED, self.SLOT_READ), (tel.cal_source, tel.read_phase))
+    self.park(car, 9000)
+    self.measure(car)
+    self.assert_timed(self.SHBT_READ, within=250)
+    self.assertEqual(0, tel.cal_pending)
+
+  def test_a_guess_the_read_handed_over_agrees_with_outlasts_one_answer(self):
+    # a read the fleet's cars of that part have, handed over, and a guess at the same: one bounded answer elsewhere is one
+    # answer still. (The PCM's read is moved under it here to have one: no part is known to do that within a drive.)
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 3000, read=self.SLOT_READ - PERIOD, beacon_per=PERIOD + 1)
+    lib.race_cal_seed(self.SLOT_READ, READ_TIMED, 300)
+    self.measure(car)
+    self.assert_guess(pending=0)
+    car.read_due += self.SHBT_READ - (self.SLOT_READ - PERIOD)
+    self.park(car, 9000)
+    self.measure(car)
+    self.assertEqual((DONE, 1, self.SLOT_READ), (tel.cal_state, tel.cal_pending, tel.read_phase))
+
+  def test_a_guess_still_moves_the_hold_off_a_read_handed_over(self):
+    # a tester's PW67-188K2-E reads at 6.2 or 16.2 ms, one or the other per power-up: on drives 000002e7 and 000002e9 the
+    # last drive's read was handed over and a guess put the hold right, a stop ahead of the measurement that bounded it
+    car = Car(self, radar_phase=RADAR, beacon_phase=RADAR + 3000, read=16200 - PERIOD, beacon_per=PERIOD + 1)
+    lib.race_cal_seed(6251, READ_TIMED, 100)
+    self.measure(car)
+    self.assert_guess(pending=0)
+    self.assertEqual((MEASURED, self.SLOT_READ), (tel.cal_source, tel.read_phase))
+    self.assertEqual(0, self.race(car))
+
   def test_how_long_after_the_radars_frame_ours_ends_is_counted_unheld(self):
     # what hold_gap_us has to cover on a car: other senders' frames with lower IDs behind the radar's frame, ours after them
     for train, over in ((0, (0, 0, 0)), (1200, (1, 0, 0)), (1900, (1, 1, 0)), (3200, (1, 1, 1))):
