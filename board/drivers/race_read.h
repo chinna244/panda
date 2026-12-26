@@ -44,6 +44,7 @@ static bool race_read_every_off = false;  // a race was lost under Every: not th
 static uint32_t race_read_votes[RACE_READS];  // of those, the ones each read explains
 
 static void race_read_restart(void) {
+  race_sure_reset();
   race_cycle_count = 0U;
   race_read_stale = 0U;
   (void)memset(race_read_votes, 0, sizeof(race_read_votes));
@@ -77,14 +78,49 @@ static bool race_read_ours(const CANPacket_t *echo) {
 static bool race_read_is(const RaceSlot *slot, uint8_t k) {
   bool is = !race_read_timed() && (race_read_kind != RACE_READ_EVERY);
   if (k != 0U) {
-    int32_t off = race_diff(race_read_phase, slot->period_us - slot->read_us[k]);
+    // with read_alt_us, on that read or on the other of the two
+    int32_t off = race_diff(race_read_phase, race_nearest_read(slot, slot->period_us - slot->read_us[k], race_read_phase));
     is = (race_read_kind == RACE_READ_TIMED) && (off < (int32_t)RACE_READ_OVER_US) && (off > -(int32_t)RACE_READ_OVER_US);
   }
   return is;
 }
 
+// fork: what the receiver may have (race_bus_hold.h, hold_on_change). At a frame of ours queued: that one too, and it is not known
+// to have been read until race_sure_done says so.
+static void race_sure_sent(const RaceSlot *slot, const CANPacket_t *sent) {
+  if (slot->hold_on_change != 0) {
+    int32_t value = slot->value(sent);
+    race_last = value;
+    race_want_sent = race_want;
+    race_may_lo = race_sure ? MIN(race_may_lo, value) : value;
+    race_may_hi = race_sure ? MAX(race_may_hi, value) : value;
+    race_may_differ = race_may_differ || (race_sure && !slot->same(sent, &race_may_frame));
+    race_sure_was = race_sure_n;
+    race_sure_n = 0U;
+  }
+}
+
+// It left the bus, clear of the read or not. behind: the sender's frame came after the read, which found our frame before this one.
+static void race_sure_done(const RaceSlot *slot, bool lost, bool behind) {
+  race_urgent = (slot->hold_on_change != 0) && lost && race_need;
+  race_need = false;
+  if ((slot->hold_on_change != 0) && !lost) {
+    race_sure_n = MIN(race_sure_was + 1U, RACE_SURE_READS);
+    if ((race_sure_n >= RACE_SURE_READS) && (race_cycle_count >= RACE_SURE_READS)) {
+      const CANPacket_t *sent = &race_cycles[race_cycle_head].sent;
+      const CANPacket_t *has = behind ? &race_cycles[(race_cycle_head + RACE_READ_RING - 1U) % RACE_READ_RING].sent : sent;
+      race_may_lo = MIN(slot->value(sent), slot->value(has));
+      race_may_hi = MAX(slot->value(sent), slot->value(has));
+      race_may_frame = *has;
+      race_may_differ = !slot->same(sent, has);
+      race_sure = true;
+    }
+  }
+}
+
 // A frame of ours was queued for this cycle.
-static void race_read_sent(const CANPacket_t *sent) {
+static void race_read_sent(const RaceSlot *slot, const CANPacket_t *sent) {
+  race_sure_sent(slot, sent);
   race_cycle_head = (race_cycle_head + 1U) % RACE_READ_RING;
   race_cycles[race_cycle_head].sent = *sent;
   race_cycles[race_cycle_head].inside = 0U;
@@ -103,15 +139,18 @@ static void race_read_done(const RaceSlot *slot, uint32_t sender_end, uint32_t o
   if ((slot->echo_addr != 0U) && race_track_locked(&race_beacon)) {
     uint32_t beacon = race_track_next(&race_beacon);
     if (race_read_timed()) {
-      uint32_t read = race_nearest(slot, beacon + race_read_phase, sender_end);
-      int32_t half = (int32_t)race_read_half;
+      uint32_t read = race_nearest_read(slot, beacon + race_read_phase, sender_end);
+      int32_t half = (int32_t)race_read_half_us(slot);
       int32_t off = race_diff(sender_end, read);
+      int32_t near = half + (int32_t)RACE_LOST_NEAR_US;
+      race_sure_done(slot, (off <= near) && (race_diff(ours_end, read) > -near), off > 0);
       behind = (off > half) && (off <= ((int32_t)RACE_READ_OVER_LATE_US + half + (int32_t)race_sender_dur));
       across = (off <= half) && (race_diff(ours_end, read) > -half);
     }
     for (uint8_t k = 0U; (k < RACE_READS) && (slot->read_us[k] != 0U); k++) {
       uint32_t read = race_nearest(slot, beacon - slot->read_us[k], sender_end);
-      if ((race_diff(read, sender_end) >= 0) && (race_diff(ours_end, read) > 0)) {
+      int32_t late = (slot->read_alt_us != 0U) ? (int32_t)RACE_READ_ALT_HALF_US : 0;  // the read may be that much later than listed
+      if ((race_diff(read, sender_end) >= -late) && (race_diff(ours_end, read) > 0)) {
         inside |= (uint8_t)(1U << k);
       }
     }
@@ -146,6 +185,7 @@ static void race_read_echo(const RaceSlot *slot, const CANPacket_t *echo) {
       uint32_t explain = 0U;
       race_read_stale += 1U;
       race_telemetry.echo_stale += 1U;
+      race_sure_reset();  // it has none of our last frames
       race_read_late = race_read_late || race_read_was_late();
       for (uint8_t k = 0U; (k < RACE_READS) && (slot->read_us[k] != 0U); k++) {
         uint32_t n = 0U;

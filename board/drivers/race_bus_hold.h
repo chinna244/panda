@@ -66,10 +66,61 @@ static void race_read_set(uint8_t kind, uint32_t phase_us, uint32_t half_us, uin
   race_telemetry.cal_source = source;
 }
 static bool race_hold_to_beacon = true;  // the running hold ends at the beacon's frame
+
+// ---- fork: holds only for a command the receiver may not have (slot hold_on_change)
+// A receiver that ignores a repeat keeps the last frame of ours it took through a read of the sender's (PW67-188K2-E: 298,987
+// echoes with the two commands apart, none the sender's). A lost read then costs nothing while openpilot asks for the same,
+// and the sender's frame is left alone: held every cycle near the read, 50 a second, the Mazda radar ended cruise with a
+// fault five times (routes 00000043, 0000004f, 00000076). So a hold runs only when what the receiver may still have is further
+// than hold_on_change from openpilot's newest request, or differs in anything but the value and the counter, and until it is
+// known to have it: two reads of ours in a row, as one was not always enough (route 00000076 t+138.7).
+// Such a receiver may read at one of two places, read_alt_us apart, by how it powered up (6.0 to 6.2 and 16.3 to 16.6 ms after
+// 0xFD): both are taken to be read, whichever was measured or stored.
+#define RACE_READ_ALT_HALF_US 500U  // how far off either place the read may be
+#define RACE_LOST_NEAR_US 200U      // past that, a read this close to either frame may have been lost
+#define RACE_SURE_READS 2U
+static int32_t race_want = 0;         // openpilot's newest request, as the slot values it,
+static int32_t race_want_sent = 0;    // the one our last frame was built from,
+static int32_t race_last = 0;         // and what that frame came to: the mode may send the sender's own value instead
+static uint32_t race_sure_n = 0U;     // reads of ours in a row,
+static uint32_t race_sure_was = 0U;   // before the frame now on its way
+static bool race_sure = false;        // race_may_lo to race_may_hi is all the receiver may have
+static int32_t race_may_lo = 0;
+static int32_t race_may_hi = 0;
+static CANPacket_t race_may_frame;    // the frame it is known to have had
+static bool race_need = false;        // the last hold due was needed (race_hold_needed),
+static bool race_urgent = false;      // and its read was lost all the same: the next one waits for no kept frame
+static bool race_may_differ = false;  // one sent since differs from that in more than the value
+
+static void race_sure_reset(void) {
+  race_sure_n = 0U;
+  race_sure_was = 0U;
+  race_sure = false;
+  race_need = false;
+  race_urgent = false;
+  race_may_differ = false;
+}
+
+static uint32_t race_read_half_us(const RaceSlot *slot) {
+  return (slot->read_alt_us != 0U) ? MAX(race_read_half, RACE_READ_ALT_HALF_US) : race_read_half;
+}
+
 // The measurement (race_cal.h) has the race: no hold, since it times our frame against the sender's,
 // but the one it asks for to check its answer, which keeps the sender's next frame back this long.
 static bool race_cal_active = false;
 static uint32_t race_cal_hold_us = 0U;
+
+// Whether the sender's frame has to be kept off the coming read.
+static bool race_hold_needed(const RaceSlot *slot) {
+  bool needed = true;
+  if ((slot->hold_on_change != 0) && race_read_timed() && !race_cal_active) {
+    int32_t next = race_last + (race_want - race_want_sent);  // what the coming frame of ours will be
+    bool has = race_sure && !race_may_differ && ((next - race_may_lo) <= slot->hold_on_change) &&
+               ((race_may_hi - next) <= slot->hold_on_change);
+    needed = !has && (race_sure_n < RACE_SURE_READS);
+  }
+  return needed;
+}
 
 // The longest the bus is held, and how much longer for the lead the bus has taught (race_track_spread):
 // a hold that leads by more must not reach less far for it. Owner's car, drive 000001fb: with a
@@ -146,6 +197,20 @@ static uint32_t race_nearest(const RaceSlot *slot, uint32_t t, uint32_t ref) {
     x += per;
   }
   return ref + (uint32_t)x;
+}
+
+// The read at t, or a period or read_alt_us from it, nearest ref.
+static uint32_t race_nearest_read(const RaceSlot *slot, uint32_t t, uint32_t ref) {
+  uint32_t read = race_nearest(slot, t, ref);
+  if (slot->read_alt_us != 0U) {
+    uint32_t other = race_nearest(slot, t + slot->read_alt_us, ref);
+    int32_t a = race_diff(read, ref);
+    int32_t b = race_diff(other, ref);
+    if (((b < 0) ? -b : b) < ((a < 0) ? -a : a)) {
+      read = other;
+    }
+  }
+  return read;
 }
 
 static void race_hold_frame(const RaceSlot *slot, CANPacket_t *h) {
@@ -249,13 +314,13 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   race_hold_armed = false;
   race_hold_cut = false;
   bool to_beacon = !race_read_timed();
-  uint32_t half = to_beacon ? 0U : race_read_half;
+  uint32_t half = to_beacon ? 0U : race_read_half_us(slot);
   uint32_t over = to_beacon ? RACE_HOLD_OVER_US : (race_read_over() + half);
   bool locked = race_track_locked(&race_sender) && race_track_locked(&race_beacon);
   if (locked) {
     // what the sender's frame must not get in ahead of: the beacon, or the read itself
     uint32_t target = race_track_next(&race_beacon) + (to_beacon ? 0U : race_read_phase);
-    beacon = race_nearest(slot, target, next);
+    beacon = to_beacon ? race_nearest(slot, target, next) : race_nearest_read(slot, target, next);
     int32_t x = race_diff(beacon, next);  // its start after the sender's earliest start
     // the sender's frame may start as late after its earliest start as the bus has been seen to keep it
     int32_t before = (int32_t)race_sender_dur + (int32_t)slot->hold_gap_us + (int32_t)slack + (int32_t)half +
@@ -291,7 +356,10 @@ static void race_hold_plan(const RaceSlot *slot, uint32_t now) {
   race_hold_deferred = false;
   if (due && !race_cal_active && !to_beacon) {
     // the latest start from which ours, following the sender's frame at once, is still done before the read
-    race_hold_latest = beacon - half - (2U * race_sender_dur) - RACE_KEEP_ROOM_US;
+    // (fork: with two places, for a read near this one: ours a little late for one further off costs an update, and the hold
+    // waits for the kept frame as it does for a measured read)
+    uint32_t reach = (slot->read_alt_us != 0U) ? MIN(half, RACE_LOST_NEAR_US) : half;
+    race_hold_latest = beacon - reach - (2U * race_sender_dur) - RACE_KEEP_ROOM_US;
     race_keep_wait = race_keep_plan(slot, start, beacon + over, race_hold_latest);
   }
   if (due && (race_diff(start, now) > 1000)) {
@@ -370,13 +438,16 @@ static bool race_guard_blocks(uint32_t now) {
 // and the interrupt that queues it again may run that many frames late. race_tx_done queues each again until race_hold_until.
 // Left out instead when the feedback guard says so (above).
 static void race_hold_begin(const RaceSlot *slot, uint32_t now) {
-  bool skip = race_guard_blocks(now);
+  bool needed = race_hold_needed(slot);
+  bool skip = needed && race_guard_blocks(now);
   if (skip && race_guard_skipped) {
     skip = false;  // the at-risk cycle before went unheld: never two in a row
     race_telemetry.guard_kept = race_count16(race_telemetry.guard_kept);
   }
   race_guard_skipped = skip;
-  if (skip) {
+  if (!needed) {
+    // the receiver has openpilot's command, whichever frame it reads
+  } else if (skip) {
     race_telemetry.guard_skips = race_count16(race_telemetry.guard_skips);
   } else {
     CANPacket_t h;
@@ -405,7 +476,8 @@ void race_timer_hold(void) {
   uint32_t now = microsecond_timer_get();
   ENTER_CRITICAL();
   if (race_hold_armed && (slot != NULL) && (slot->period_us != 0U)) {
-    if ((race_keep_wait != 0U) && !race_hold_deferred && (race_diff(race_hold_latest, now) > RACE_KEEP_ARM_US)) {
+    race_need = race_hold_needed(slot);
+    if ((race_keep_wait != 0U) && !race_urgent && !race_hold_deferred && (race_diff(race_hold_latest, now) > RACE_KEEP_ARM_US)) {
       race_hold_deferred = true;
       race_hw_timer_arm(RACE_TIMER_HOLD, race_hold_latest);
     } else {

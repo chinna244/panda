@@ -87,6 +87,9 @@ static bool race_hold(const RaceSlot *slot, const CANPacket_t *to_push, uint8_t 
     race_op_ts = microsecond_timer_get();
     race_op_held = true;
     race_op_stale = false;
+    if (slot->hold_on_change != 0) {
+      race_want = slot->value(to_push);
+    }
     EXIT_CRITICAL();
   }
   return held;
@@ -116,7 +119,7 @@ static void race_fire(const RaceSlot *slot, const CANPacket_t *stock, uint32_t n
         can_send(&out, slot->bus, true);
       }
       race_telemetry.fires += 1U;
-      race_read_sent(&out);
+      race_read_sent(slot, &out);
     }
   }
   if (!built) {
