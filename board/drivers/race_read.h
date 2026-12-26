@@ -27,6 +27,7 @@
 #define RACE_READ_LAG_MIN 1U   // the echo reports on the cycles from this old
 #define RACE_READ_LAG_MAX 6U   // to this old,
 #define RACE_READ_LAG_NEED 4U  // and a read explains it when it was in the gap in this many of them
+#define RACE_MISS_AGES 5U      // an echo with none of our last this many frames: the receiver is behind
 #define RACE_READ_STALE 6U     // stale echoes in a row before the read is moved
 
 typedef struct {
@@ -57,15 +58,18 @@ static void race_read_reset(void) {
   race_read_phase = 0U;
   race_read_half = 0U;
   race_read_every_off = false;
+  race_miss_age = RACE_MISS_KEEP;
+  race_echo_age = 0U;
+  race_hold_load = 0U;
   race_read_late = false;
   race_read_restart();
 }
 
 // Whether the receiver's echo shows one of our last frames.
-static bool race_read_ours(const CANPacket_t *echo) {
+static bool race_read_ours(const CANPacket_t *echo, uint32_t recent) {
   bool taken = false;
   mpu_safety_open();
-  for (uint32_t i = 0U; i < RACE_READ_RECENT; i++) {
+  for (uint32_t i = 0U; i < recent; i++) {
     if (safety_race_echo(echo, &race_cycles[(race_cycle_head + RACE_READ_RING - i) % RACE_READ_RING].sent)) {
       taken = true;
     }
@@ -92,11 +96,20 @@ static void race_sure_sent(const RaceSlot *slot, const CANPacket_t *sent) {
     int32_t value = slot->value(sent);
     race_last = value;
     race_want_sent = race_want;
-    race_may_lo = race_sure ? MIN(race_may_lo, value) : value;
-    race_may_hi = race_sure ? MAX(race_may_hi, value) : value;
-    race_may_differ = race_may_differ || (race_sure && !slot->same(sent, &race_may_frame));
-    race_sure_was = race_sure_n;
-    race_sure_n = 0U;
+    race_may_lo = race_may_known ? MIN(race_may_lo, value) : value;
+    race_may_hi = race_may_known ? MAX(race_may_hi, value) : value;
+    race_new_lo = race_may_known ? MIN(race_new_lo, value) : value;
+    race_new_hi = race_may_known ? MAX(race_new_hi, value) : value;
+    race_may_known = true;
+    if ((race_cycle_count == 0U) || !slot->same(sent, &race_cycles[race_cycle_head].sent)) {
+      race_same_n = 0U;
+      race_same_age = 0U;
+    }
+    race_same_age = MIN(race_same_age + 1U, 0xFFFFU);
+    race_hold_age = MIN(race_hold_age + 1U, 0xFFFFU);
+    race_hold_load -= MIN(race_hold_load, 1U);
+    race_miss_age = MIN(race_miss_age + 1U, RACE_MISS_KEEP);
+    race_echo_age = MIN(race_echo_age + 1U, 0xFFFFU);
   }
 }
 
@@ -104,16 +117,16 @@ static void race_sure_sent(const RaceSlot *slot, const CANPacket_t *sent) {
 static void race_sure_done(const RaceSlot *slot, bool lost, bool behind) {
   race_urgent = (slot->hold_on_change != 0) && lost && race_need;
   race_need = false;
-  if ((slot->hold_on_change != 0) && !lost) {
-    race_sure_n = MIN(race_sure_was + 1U, RACE_SURE_READS);
-    if ((race_sure_n >= RACE_SURE_READS) && (race_cycle_count >= RACE_SURE_READS)) {
-      const CANPacket_t *sent = &race_cycles[race_cycle_head].sent;
-      const CANPacket_t *has = behind ? &race_cycles[(race_cycle_head + RACE_READ_RING - 1U) % RACE_READ_RING].sent : sent;
-      race_may_lo = MIN(slot->value(sent), slot->value(has));
-      race_may_hi = MAX(slot->value(sent), slot->value(has));
-      race_may_frame = *has;
-      race_may_differ = !slot->same(sent, has);
-      race_sure = true;
+  if ((slot->hold_on_change != 0) && !lost && (race_cycle_count > (behind ? 1U : 0U))) {
+    int32_t value = slot->value(&race_cycles[race_cycle_head].sent);
+    int32_t has = behind ? slot->value(&race_cycles[(race_cycle_head + RACE_READ_RING - 1U) % RACE_READ_RING].sent) : value;
+    race_may_lo = MIN(race_new_lo, has);
+    race_may_hi = MAX(race_new_hi, has);
+    race_new_lo = MIN(value, has);
+    race_new_hi = MAX(value, has);
+    race_sure_n = MIN(race_sure_n + 1U, RACE_SURE_READS);
+    if (!behind || (race_same_age > 1U)) {
+      race_same_n = MIN(race_same_n + 1U, RACE_SURE_READS);
     }
   }
 }
@@ -174,10 +187,14 @@ static bool race_read_was_late(void) {
 
 // The receiver's echo frame.
 static void race_read_echo(const RaceSlot *slot, const CANPacket_t *echo) {
+  race_echo_age = 0U;
+  if ((slot->hold_on_change != 0) && (race_cycle_count >= RACE_MISS_AGES) && !slot->probe && !race_cal_active && !race_read_ours(echo, RACE_MISS_AGES)) {
+    race_miss_age = 0U;
+  }
   // not in the parked test, which holds nothing, or the measurement, which moves our frame about on purpose
   if ((race_cycle_count >= RACE_READ_RING) && !slot->probe && !race_cal_active) {
     race_telemetry.echo_frames += 1U;
-    if (race_read_ours(echo)) {
+    if (race_read_ours(echo, RACE_READ_RECENT)) {
       race_read_stale = 0U;
       (void)memset(race_read_votes, 0, sizeof(race_read_votes));
     } else {

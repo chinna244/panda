@@ -73,32 +73,58 @@ static bool race_hold_to_beacon = true;  // the running hold ends at the beacon'
 // and the sender's frame is left alone: held every cycle near the read, 50 a second, the Mazda radar ended cruise with a
 // fault five times (routes 00000043, 0000004f, 00000076). So a hold runs only when what the receiver may still have is further
 // than hold_on_change from openpilot's newest request, or differs in anything but the value and the counter, and until it is
-// known to have it: two reads of ours in a row, as one was not always enough (route 00000076 t+138.7).
+// known to have it: two reads of ours, as one was not always enough (route 00000076 t+138.7).
 // Such a receiver may read at one of two places, read_alt_us apart, by how it powered up (6.0 to 6.2 and 16.3 to 16.6 ms after
 // 0xFD): both are taken to be read, whichever was measured or stored.
 #define RACE_READ_ALT_HALF_US 500U  // how far off either place the read may be
 #define RACE_LOST_NEAR_US 200U      // past that, a read this close to either frame may have been lost
 #define RACE_SURE_READS 2U
+// Fewer holds were not enough: they came 20 to 33 a second while the command moved (a launch, braking), and the radar ended cruise
+// twice within a second of that (routes 00000077 t+733, 00000079 t+256.5). None of 7 such ends came with fewer than 20 in the
+// second before. And most were for nothing: a drive with none at all, through every place of the radar's frame, never had the
+// echo behind (00000075, 1,020 s). So:
+// - a hold needs proof: the echo showed the receiver behind our frames within the last RACE_MISS_KEEP (the two schedules drift by
+//   63 us a second, so a read that misses goes on missing for seconds), or our frame changed in more than the value, which the
+//   echo does not show, or the request is well below all it may have: braking does not wait for the echo, 3 frames behind.
+//   With no echo coming there is nothing to wait for: held for as if it were behind
+#define RACE_MISS_KEEP 500U      // frames
+#define RACE_ECHO_LOST 5U        // frames of ours with none
+// - holds are few: one in RACE_HOLD_EVERY frames, about 10 in a second and half of what the radar ended cruise after, and one more for a
+//   change of the radar's stop bits. With what it has unknown they come in pairs, as it may need both reads. Only where it may have
+//   RACE_HOLD_SHORT too little brake (0.4 m/s2) do they come RACE_HOLD_SOON apart: at the usual rate a hard brake fell 1.5 m/s2 behind. A
+//   receiver that follows none of them is not brought back by more: openpilot ends the race on its echo (opendbc carstate
+//   update_race, RACE_FREEZE_T)
+#define RACE_HOLD_SHORT 410      // in the slot's value
+#define RACE_HOLD_SOON 3U
+#define RACE_HOLD_EVERY 6U
+#define RACE_HOLD_NEAR_LESS 205  // the request this far below it, in the slot's value (0.2 m/s2: braking), is not near,
+#define RACE_HOLD_NEAR_MORE 307  // nor this far above
 static int32_t race_want = 0;         // openpilot's newest request, as the slot values it,
 static int32_t race_want_sent = 0;    // the one our last frame was built from,
 static int32_t race_last = 0;         // and what that frame came to: the mode may send the sender's own value instead
-static uint32_t race_sure_n = 0U;     // reads of ours in a row,
-static uint32_t race_sure_was = 0U;   // before the frame now on its way
-static bool race_sure = false;        // race_may_lo to race_may_hi is all the receiver may have
-static int32_t race_may_lo = 0;
+static uint32_t race_sure_n = 0U;     // its reads of ours, up to RACE_SURE_READS,
+static uint32_t race_same_n = 0U;     // the same since a frame last differed in more than the value,
+static uint32_t race_same_age = 0U;   // and our frames since
+static bool race_may_known = false;   // a frame of ours has gone since the last reset: the bounds below hold
+static int32_t race_may_lo = 0;       // all the receiver may have: our frames from its last read of ours but one
 static int32_t race_may_hi = 0;
-static CANPacket_t race_may_frame;    // the frame it is known to have had
+static int32_t race_new_lo = 0;       // what it has if its last read of ours was enough
+static int32_t race_new_hi = 0;
+static uint32_t race_hold_age = 0xFFFFU;  // our frames since the last hold: kept through everything, so no reset gets around the spacing
+static uint32_t race_hold_load = 0U;      // RACE_HOLD_EVERY a hold, one off a frame
+static uint32_t race_hold_run = 0U;       // holds in a row, the last one included
+static uint32_t race_echo_age = 0U;       // our frames since the last echo
+static uint32_t race_miss_age = RACE_MISS_KEEP;  // our frames since the echo last showed the receiver behind
 static bool race_need = false;        // the last hold due was needed (race_hold_needed),
 static bool race_urgent = false;      // and its read was lost all the same: the next one waits for no kept frame
-static bool race_may_differ = false;  // one sent since differs from that in more than the value
 
 static void race_sure_reset(void) {
+  race_may_known = false;
   race_sure_n = 0U;
-  race_sure_was = 0U;
-  race_sure = false;
+  race_same_n = 0U;
+  race_same_age = 0U;
   race_need = false;
   race_urgent = false;
-  race_may_differ = false;
 }
 
 static uint32_t race_read_half_us(const RaceSlot *slot) {
@@ -113,11 +139,19 @@ static uint32_t race_cal_hold_us = 0U;
 // Whether the sender's frame has to be kept off the coming read.
 static bool race_hold_needed(const RaceSlot *slot) {
   bool needed = true;
-  if ((slot->hold_on_change != 0) && race_read_timed() && !race_cal_active) {
+  if ((slot->hold_on_change != 0) && !race_cal_active) {
+    bool timed = race_read_timed();  // or its reads are not known apart, and only the echo tells of them
     int32_t next = race_last + (race_want - race_want_sent);  // what the coming frame of ours will be
-    bool has = race_sure && !race_may_differ && ((next - race_may_lo) <= slot->hold_on_change) &&
-               ((race_may_hi - next) <= slot->hold_on_change);
-    needed = !has && (race_sure_n < RACE_SURE_READS);
+    bool sure = timed && (race_sure_n >= RACE_SURE_READS) && (race_same_n >= RACE_SURE_READS);
+    bool has = sure && ((next - race_may_lo) <= slot->hold_on_change) && ((race_may_hi - next) <= slot->hold_on_change);
+    bool near = ((race_may_hi - next) <= RACE_HOLD_NEAR_LESS) && ((next - race_may_lo) <= RACE_HOLD_NEAR_MORE);
+    bool proven = (race_miss_age < RACE_MISS_KEEP) || (race_echo_age > RACE_ECHO_LOST) || (sure && ((race_may_hi - next) > RACE_HOLD_NEAR_LESS)) || (timed && (race_same_n < RACE_SURE_READS));
+    bool few = race_hold_load <= ((race_same_n < RACE_SURE_READS) ? RACE_HOLD_EVERY : 0U);
+    bool brake = race_may_known && ((race_may_hi - next) > RACE_HOLD_SHORT);
+    bool slow = sure ? near : (race_hold_run >= RACE_SURE_READS);  // after a pair the next waits longer
+    bool apart = race_hold_age >= (slow ? RACE_HOLD_EVERY : RACE_HOLD_SOON);
+    bool second = !sure && (race_hold_age == 1U) && (race_hold_run == 1U);  // of a pair
+    needed = !has && proven && (((few || brake) && apart) || second);
   }
   return needed;
 }
@@ -453,6 +487,10 @@ static void race_hold_begin(const RaceSlot *slot, uint32_t now) {
     CANPacket_t h;
     race_hold_frame(slot, &h);
     race_hold_sent = true;
+    race_hold_run = (race_hold_age <= 1U) ? (race_hold_run + 1U) : 1U;
+    race_hold_age = 0U;
+    // the ceiling: those of a hard brake, the measurement's and other slots' must not keep its next one waiting
+    race_hold_load = MIN(race_hold_load + RACE_HOLD_EVERY, 2U * RACE_HOLD_EVERY);
     race_hold_t0 = now;
     race_hold_queued = 0U;
     for (uint8_t i = 0U; i < RACE_HOLD_FRAMES; i++) {

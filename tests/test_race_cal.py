@@ -590,6 +590,21 @@ class TestRaceCal(unittest.TestCase):
         self.measure(car)
         self.assertEqual(READ_EVERY, tel.read)
 
+  def test_a_pcm_held_for_on_a_change_is_never_taken_for_every(self):
+    # fork: the same answers, on the PCM known to have a read (slot hold_on_change): Every would hold for none of its misses
+    lib.safety_param_sp(16)
+    try:
+      for first, drift in ((8500, 6000), (2500, 7000), (13500, 12000)):
+        with self.subTest(first=first, drift=drift):
+          configure()
+          car = self.denso(first, radar_per=PERIOD - 2, radar_jitter=400, seed=first)
+          self.measure(car)
+          car.drift(drift)
+          self.measure(car)
+          self.assertNotEqual(READ_EVERY, tel.read)
+    finally:
+      lib.safety_param_sp(0)
+
   def test_one_read_is_never_taken_for_none(self):
     # a PCM with one read gives the same answer wherever the radar's frame is, stop after stop
     for read, kind in ((1000, READ_BURST), (-3930, READ_TIMED), (-8930, READ_TIMED), (-13930, READ_TIMED)):

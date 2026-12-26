@@ -362,8 +362,10 @@ static void race_cal_give(const RaceSlot *slot, uint8_t kind) {
   bool as_last = race_cal_last.known && !(guess && race_cal_last.guess && bounded) &&
                  race_cal_same(placed, kind, at, race_cal_last.kind != RACE_READ_BURST, race_cal_last.kind, race_cal_last.at, per);
   // still what a receiver that checks every frame answers, or two answers that moved with the sender, neither the read in use
-  bool every = ((race_read_kind == RACE_READ_EVERY) && (!found || (ahead <= RACE_CAL_STAY_US))) ||
-               (near && moved && race_cal_last.near && !as_used && !race_read_every_off);
+  // (fork: never for a receiver held for on a change: it has a read, and Every holds for none)
+  bool every = (slot->hold_on_change == 0) &&
+               (((race_read_kind == RACE_READ_EVERY) && (!found || (ahead <= RACE_CAL_STAY_US))) ||
+                (near && moved && race_cal_last.near && !as_used && !race_read_every_off));
   uint8_t which = 0U;
   int32_t where = 0;
   bool on_slot = found && !(guess && bounded) && (race_cal_slots(slot, &which, &where) != 0U);
@@ -790,7 +792,7 @@ static void race_cal_echo(const RaceSlot *slot, const CANPacket_t *echo) {
     uint8_t kind = RACE_CAL_OUT_STALE;
     bool answer = true;
     if (moved) {
-      kind = race_read_ours(echo) ? RACE_CAL_OUT_FRESH : RACE_CAL_OUT_NONE;
+      kind = race_read_ours(echo, RACE_READ_RECENT) ? RACE_CAL_OUT_FRESH : RACE_CAL_OUT_NONE;
       race_cal.still = 0U;
     } else {
       // the receiver need not renew its echo in every frame: only this many unmoved say it stands still
